@@ -46,8 +46,13 @@ is validated. `ServiceClient` uses an in-memory cache by default; callers can in
 set an authentication-aware cache partition, or override the Service Document, Collection, and
 Offering fallback lifetimes.
 
+Custom cache adapters implement async `get`, `set`, and `delete` methods. Each receives a
+`CacheRequest` with an opaque lookup key, resource class, and access scope. Use the SDK-generated
+key to look up records; the SDK still decides freshness and issues conditional requests.
+
 Each client has an isolated cache partition, including when sharing a `Cache`. Use
-`with_cache_partition` only to share responses between clients with the same authentication context.
+`with_cache_partition` with a non-secret label only to share responses between clients with the
+same access context. Use `with_anonymous_cache_scope` only when neither transport attaches credentials.
 Manual `continue_offerings` and `continue_collections` calls use HTTP freshness headers without a
 fallback lifetime: an opaque continuation URL does not identify whether it originated in a search.
 The automatic traversal methods retain the originating operation's fallback policy.

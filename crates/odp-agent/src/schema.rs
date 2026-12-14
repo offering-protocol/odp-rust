@@ -4,7 +4,7 @@ use jsonschema::Registry;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::{AgentError, ServiceClient};
+use crate::{AgentError, CacheResource, ServiceClient};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 const MAXIMUM_DEPTH: usize = 8;
@@ -24,6 +24,7 @@ const VOCABULARIES: &[&str] = &[
 pub(crate) async fn resolve_schema(
     client: &ServiceClient,
     target: &str,
+    cache_resource: CacheResource,
     attributes: Option<&BTreeMap<String, Value>>,
 ) -> Result<(Value, Option<bool>), AgentError> {
     let root_url = document_url(target)?;
@@ -48,7 +49,7 @@ pub(crate) async fn resolve_schema(
         let resource = client
             .supporting_resource(
                 url.as_str(),
-                "attribute-schema",
+                cache_resource,
                 "application/schema+json",
                 &["application/schema+json"],
                 MAXIMUM_DOCUMENT_BYTES,
@@ -437,10 +438,15 @@ mod tests {
         let invalid = BTreeMap::from([("plant".to_owned(), Value::from(4))]);
 
         assert_eq!(
-            resolve_schema(&client, "https://schemas.example/root.json", Some(&valid))
-                .await
-                .unwrap()
-                .1,
+            resolve_schema(
+                &client,
+                "https://schemas.example/root.json",
+                CacheResource::AttributeSchema,
+                Some(&valid)
+            )
+            .await
+            .unwrap()
+            .1,
             Some(true)
         );
 
@@ -454,10 +460,15 @@ mod tests {
             .unwrap()
             .with_supporting_transport(transport);
         assert_eq!(
-            resolve_schema(&client, "https://schemas.example/root.json", Some(&invalid))
-                .await
-                .unwrap()
-                .1,
+            resolve_schema(
+                &client,
+                "https://schemas.example/root.json",
+                CacheResource::AttributeSchema,
+                Some(&invalid)
+            )
+            .await
+            .unwrap()
+            .1,
             Some(false)
         );
     }
@@ -485,6 +496,7 @@ mod tests {
             resolve_schema(
                 &client,
                 "https://schemas.example/offering.json",
+                CacheResource::AttributeSchema,
                 Some(&valid)
             )
             .await
@@ -513,6 +525,7 @@ mod tests {
             resolve_schema(
                 &client,
                 "https://schemas.example/offering.json",
+                CacheResource::AttributeSchema,
                 Some(&invalid)
             )
             .await
@@ -539,7 +552,7 @@ mod tests {
                 .unwrap()
                 .with_supporting_transport(transport);
 
-            let error = resolve_schema(&client, "https://schemas.example/root.json", None)
+            let error = resolve_schema(&client, "https://schemas.example/root.json", CacheResource::AttributeSchema, None)
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -564,10 +577,15 @@ mod tests {
         let invalid = BTreeMap::from([("plant".to_owned(), Value::from(4))]);
 
         assert_eq!(
-            resolve_schema(&client, "https://schemas.example/root.json", Some(&valid))
-                .await
-                .unwrap()
-                .1,
+            resolve_schema(
+                &client,
+                "https://schemas.example/root.json",
+                CacheResource::AttributeSchema,
+                Some(&valid)
+            )
+            .await
+            .unwrap()
+            .1,
             Some(true)
         );
 
@@ -580,10 +598,15 @@ mod tests {
             .unwrap()
             .with_supporting_transport(transport);
         assert_eq!(
-            resolve_schema(&client, "https://schemas.example/root.json", Some(&invalid))
-                .await
-                .unwrap()
-                .1,
+            resolve_schema(
+                &client,
+                "https://schemas.example/root.json",
+                CacheResource::AttributeSchema,
+                Some(&invalid)
+            )
+            .await
+            .unwrap()
+            .1,
             Some(false)
         );
     }

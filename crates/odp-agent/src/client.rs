@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
-use crate::{Cache, CacheFallbacks, CacheRecord, SecureTransport, default_cache};
+use crate::{
+    Cache, CacheFallbacks, CacheKey, CachePartition, CacheRecord, CacheRequest, CacheResource,
+    CacheScope, SecureTransport, default_cache,
+};
 
 const MEDIA_TYPE: &str = "application/odp+json";
 const PROBLEM_MEDIA_TYPE: &str = "application/problem+json";
@@ -84,7 +87,7 @@ pub struct ServiceClient {
     accept_language: Option<String>,
     cache: Arc<dyn Cache>,
     cache_fallbacks: CacheFallbacks,
-    cache_partition: String,
+    cache_scope: CacheScope,
     service_origin: String,
     supporting_transport: Arc<dyn Transport>,
     transport: Arc<dyn Transport>,
@@ -127,7 +130,7 @@ impl ServiceClient {
             accept_language: None,
             cache: default_cache(),
             cache_fallbacks: CacheFallbacks::default(),
-            cache_partition: sha256_hex(&partition),
+            cache_scope: CacheScope::Isolated(CachePartition::from_label(&partition)),
             service_origin: derive_service_origin(service_url)
                 .map_err(|error| AgentError::InvalidRequest(error.to_string()))?,
             supporting_transport,
@@ -137,6 +140,12 @@ impl ServiceClient {
 
     pub fn with_accept_language(mut self, language: impl Into<String>) -> Self {
         self.accept_language = Some(language.into());
+        self
+    }
+
+    /// Share entries with other anonymous clients. Both transports must be credential-free.
+    pub fn with_anonymous_cache_scope(mut self) -> Self {
+        self.cache_scope = CacheScope::Anonymous;
         self
     }
 
@@ -150,8 +159,11 @@ impl ServiceClient {
         self
     }
 
+    /// Share entries only with clients using the same access context.
+    /// The label must be non-secret; do not pass credentials or authorization headers.
     pub fn with_cache_partition(mut self, partition: impl Into<String>) -> Self {
-        self.cache_partition = partition.into();
+        self.cache_scope =
+            CacheScope::Isolated(CachePartition::from_label(partition.into().as_bytes()));
         self
     }
 
@@ -170,7 +182,10 @@ impl ServiceClient {
                 target,
                 Vec::new(),
                 MAX_DOCUMENT_BYTES,
-                self.cache_fallbacks.service_document,
+                CachePolicy::new(
+                    CacheResource::ServiceDocument,
+                    self.cache_fallbacks.service_document,
+                ),
                 validate_service_document_bytes,
             )
             .await?;
@@ -282,7 +297,7 @@ impl ServiceClient {
                 target,
                 Vec::new(),
                 MAX_RESOURCE_BYTES,
-                fallback,
+                CachePolicy::new(CacheResource::CollectionContinuation, fallback),
                 validate_collection_page_bytes,
             )
             .await?;
@@ -309,7 +324,7 @@ impl ServiceClient {
                 target,
                 Vec::new(),
                 MAX_RESOURCE_BYTES,
-                fallback,
+                CachePolicy::new(CacheResource::OfferingContinuation, fallback),
                 validate_offering_page_bytes,
             )
             .await?;
@@ -440,13 +455,23 @@ impl ServiceClient {
                 .query_pairs_mut()
                 .append_pair("limit", &limit.to_string());
         }
-        let fallback = if matches!(
-            operation,
-            Operation::GetCollection | Operation::ListCollections | Operation::SearchCollections
-        ) {
-            self.cache_fallbacks.collection
-        } else {
-            self.cache_fallbacks.offering
+        let (resource, fallback) = match operation {
+            Operation::GetCollection => {
+                (CacheResource::Collection, self.cache_fallbacks.collection)
+            }
+            Operation::ListCollections => (
+                CacheResource::CollectionList,
+                self.cache_fallbacks.collection,
+            ),
+            Operation::GetOffering => (CacheResource::Offering, self.cache_fallbacks.offering),
+            Operation::ListOfferings | Operation::ListCollectionOfferings => {
+                (CacheResource::OfferingList, self.cache_fallbacks.offering)
+            }
+            _ => {
+                return Err(AgentError::InvalidRequest(
+                    "ODP operation does not read a catalog resource or list".to_owned(),
+                ));
+            }
         };
         let validator = response_validator(operation);
         Ok(self
@@ -455,7 +480,7 @@ impl ServiceClient {
                 target,
                 Vec::new(),
                 MAX_RESOURCE_BYTES,
-                fallback,
+                CachePolicy::new(resource, fallback),
                 validator,
             )
             .await?
@@ -489,7 +514,15 @@ impl ServiceClient {
         target
             .query_pairs_mut()
             .append_pair("representation", representation_name(representation));
-        let fallback = self.cache_fallbacks.search;
+        let resource = match operation {
+            Operation::SearchCollections => CacheResource::CollectionSearch,
+            Operation::SearchOfferings => CacheResource::OfferingSearch,
+            _ => {
+                return Err(AgentError::InvalidRequest(
+                    "ODP operation is not a search".to_owned(),
+                ));
+            }
+        };
         let validator = response_validator(operation);
         Ok(self
             .request_cached(
@@ -497,7 +530,7 @@ impl ServiceClient {
                 target,
                 body,
                 MAX_RESOURCE_BYTES,
-                fallback,
+                CachePolicy::new(resource, self.cache_fallbacks.search),
                 validator,
             )
             .await?
@@ -524,17 +557,24 @@ impl ServiceClient {
         target: Url,
         body: Vec<u8>,
         maximum_bytes: usize,
-        fallback: Duration,
+        policy: CachePolicy,
         validate: fn(&[u8]) -> Result<(), AgentError>,
     ) -> Result<Response, AgentError> {
-        let key = format!(
-            "{}\n{}",
-            self.cache_key(method, target.as_str(), &body),
-            fallback.as_nanos()
+        let cache_request = self.cache_request(
+            policy,
+            method,
+            target.as_str(),
+            &body,
+            self.accept_language.as_deref().unwrap_or_default(),
         );
+        let fallback = policy.fallback;
         let request_origin = derive_service_origin(target.as_str())
             .map_err(|error| AgentError::InvalidRequest(error.to_string()))?;
-        let cached = self.cache.get(&key).map_err(AgentError::Cache)?;
+        let cached = self
+            .cache
+            .get(&cache_request)
+            .await
+            .map_err(AgentError::Cache)?;
         let now = SystemTime::now();
         if let Some(record) = &cached {
             if now < record.expires_at {
@@ -580,8 +620,11 @@ impl ServiceClient {
                     "ODP response returned 304 without a cached representation".to_owned(),
                 ));
             };
-            if no_store(&raw.headers) {
-                self.cache.delete(&key).map_err(AgentError::Cache)?;
+            if storage_forbidden(&raw.headers, cache_request.scope) {
+                self.cache
+                    .delete(&cache_request)
+                    .await
+                    .map_err(AgentError::Cache)?;
                 return Ok(Response {
                     body: record.body,
                     final_url: record.final_url,
@@ -592,7 +635,8 @@ impl ServiceClient {
             record.stored_at = now;
             record.final_url = raw.final_url;
             self.cache
-                .set(key, record.clone())
+                .set(&cache_request, record.clone())
+                .await
                 .map_err(AgentError::Cache)?;
             return Ok(Response {
                 body: record.body,
@@ -602,12 +646,15 @@ impl ServiceClient {
         }
         let response = consume(raw, maximum_bytes)?;
         validate(&response.body)?;
-        if !cacheable(method, &response.headers, fallback) {
-            self.cache.delete(&key).map_err(AgentError::Cache)?;
+        if !cacheable(method, &response.headers, fallback, cache_request.scope) {
+            self.cache
+                .delete(&cache_request)
+                .await
+                .map_err(AgentError::Cache)?;
         } else {
             self.cache
                 .set(
-                    key,
+                    &cache_request,
                     CacheRecord {
                         body: response.body.clone(),
                         etag: response.headers.get("etag").cloned(),
@@ -618,6 +665,7 @@ impl ServiceClient {
                         stored_at: now,
                     },
                 )
+                .await
                 .map_err(AgentError::Cache)?;
         }
         Ok(Response {
@@ -694,15 +742,39 @@ impl ServiceClient {
         }
     }
 
-    fn cache_key(&self, method: &str, target: &str, body: &[u8]) -> String {
-        format!(
-            "{}\n{}\n{}\n{}\n{}",
-            self.cache_partition,
-            method,
-            target,
-            self.accept_language.as_deref().unwrap_or_default(),
-            sha256_hex(body)
-        )
+    fn cache_request(
+        &self,
+        policy: CachePolicy,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        variant: &str,
+    ) -> CacheRequest {
+        let mut digest = Sha256::new();
+        digest.update(b"odp-cache-key\0");
+        match self.cache_scope {
+            CacheScope::Anonymous => digest.update([0]),
+            CacheScope::Isolated(partition) => {
+                digest.update([1]);
+                digest.update(partition.as_bytes());
+            }
+        }
+        for part in [
+            policy.resource.key_tag(),
+            method.as_bytes(),
+            target.as_bytes(),
+            variant.as_bytes(),
+            body,
+        ] {
+            digest.update((part.len() as u64).to_be_bytes());
+            digest.update(part);
+        }
+        digest.update(policy.fallback.as_nanos().to_be_bytes());
+        CacheRequest {
+            key: CacheKey::from_digest(digest),
+            resource: policy.resource,
+            scope: self.cache_scope,
+        }
     }
 
     pub(crate) fn service_origin(&self) -> &str {
@@ -712,7 +784,7 @@ impl ServiceClient {
     pub(crate) async fn linked_odp(
         &self,
         target: Url,
-        fallback: Duration,
+        resource: CacheResource,
         validate: fn(&[u8]) -> Result<(), AgentError>,
     ) -> Result<Vec<u8>, AgentError> {
         Ok(self
@@ -721,7 +793,7 @@ impl ServiceClient {
                 target,
                 Vec::new(),
                 MAX_RESOURCE_BYTES,
-                fallback,
+                CachePolicy::new(resource, self.cache_fallbacks.capabilities),
                 validate,
             )
             .await?
@@ -735,7 +807,7 @@ impl ServiceClient {
     pub(crate) async fn supporting_json(
         &self,
         target: &str,
-        resource_class: &str,
+        resource_class: CacheResource,
         accept: &str,
         media_types: &[&str],
         maximum_bytes: usize,
@@ -757,7 +829,7 @@ impl ServiceClient {
     pub(crate) async fn supporting_resource(
         &self,
         target: &str,
-        resource_class: &str,
+        resource_class: CacheResource,
         accept: &str,
         media_types: &[&str],
         maximum_bytes: usize,
@@ -774,11 +846,18 @@ impl ServiceClient {
                 "ODP supporting document URL must use HTTPS".to_owned(),
             ));
         }
-        let key = format!(
-            "{}:{resource_class}\nGET\n{target}\n{accept}",
-            self.cache_partition
+        let cache_request = self.cache_request(
+            CachePolicy::new(resource_class, fallback),
+            "GET",
+            target,
+            &[],
+            accept,
         );
-        let cached = self.cache.get(&key).map_err(AgentError::Cache)?;
+        let cached = self
+            .cache
+            .get(&cache_request)
+            .await
+            .map_err(AgentError::Cache)?;
         let now = SystemTime::now();
         if let Some(record) = &cached {
             if now < record.expires_at {
@@ -852,15 +931,19 @@ impl ServiceClient {
                             .to_owned(),
                     ));
                 };
-                if no_store(&response.headers) {
-                    self.cache.delete(&key).map_err(AgentError::Cache)?;
+                if storage_forbidden(&response.headers, cache_request.scope) {
+                    self.cache
+                        .delete(&cache_request)
+                        .await
+                        .map_err(AgentError::Cache)?;
                 } else {
                     record.expires_at =
                         revalidated_expiration(&response.headers, &record, fallback, now);
                     record.stored_at = now;
                     record.final_url = current.to_string();
                     self.cache
-                        .set(key.clone(), record.clone())
+                        .set(&cache_request, record.clone())
+                        .await
                         .map_err(AgentError::Cache)?;
                 }
                 return supporting_document(&record.body, &record.final_url, resource_class);
@@ -896,12 +979,15 @@ impl ServiceClient {
                 ));
             }
             let document = supporting_document(&response.body, current.as_str(), resource_class)?;
-            if !cacheable("GET", &response.headers, fallback) {
-                self.cache.delete(&key).map_err(AgentError::Cache)?;
+            if !cacheable("GET", &response.headers, fallback, cache_request.scope) {
+                self.cache
+                    .delete(&cache_request)
+                    .await
+                    .map_err(AgentError::Cache)?;
             } else {
                 self.cache
                     .set(
-                        key.clone(),
+                        &cache_request,
                         CacheRecord {
                             body: response.body,
                             etag: response.headers.get("etag").cloned(),
@@ -912,10 +998,23 @@ impl ServiceClient {
                             stored_at: now,
                         },
                     )
+                    .await
                     .map_err(AgentError::Cache)?;
             }
             return Ok(document);
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachePolicy {
+    resource: CacheResource,
+    fallback: Duration,
+}
+
+impl CachePolicy {
+    const fn new(resource: CacheResource, fallback: Duration) -> Self {
+        Self { resource, fallback }
     }
 }
 
@@ -928,26 +1027,20 @@ pub(crate) struct SupportingDocument {
 fn supporting_document(
     body: &[u8],
     final_url: &str,
-    resource_class: &str,
+    resource_class: CacheResource,
 ) -> Result<SupportingDocument, AgentError> {
     let value = decode_json_object(body)?;
-    odp_core::validate_json_depth(&value, if resource_class == "openapi" { 32 } else { 16 })?;
+    let maximum_depth = if resource_class == CacheResource::OpenApiDocument {
+        32
+    } else {
+        16
+    };
+    odp_core::validate_json_depth(&value, maximum_depth)?;
     Ok(SupportingDocument {
         value,
         final_url: final_url.to_owned(),
         bytes: body.len(),
     })
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(data);
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        encoded.push(HEX[usize::from(byte >> 4)] as char);
-        encoded.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    encoded
 }
 
 fn parse_agent_collection_page(data: &[u8]) -> Result<Page<Collection>, ParseError> {
@@ -1188,12 +1281,22 @@ fn revalidated_expiration(
     }
 }
 
-fn no_store(headers: &BTreeMap<String, String>) -> bool {
-    cache_directives(headers).contains_key("no-store")
+fn storage_forbidden(headers: &BTreeMap<String, String>, scope: CacheScope) -> bool {
+    let directives = cache_directives(headers);
+    directives.contains_key("no-store")
+        || (scope == CacheScope::Anonymous && directives.contains_key("private"))
 }
 
-fn cacheable(method: &str, headers: &BTreeMap<String, String>, fallback: Duration) -> bool {
-    if !matches!(method, "GET" | "POST") || !supported_vary(headers) || no_store(headers) {
+fn cacheable(
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    fallback: Duration,
+    scope: CacheScope,
+) -> bool {
+    if !matches!(method, "GET" | "POST")
+        || !supported_vary(headers)
+        || storage_forbidden(headers, scope)
+    {
         return false;
     }
     let directives = cache_directives(headers);
@@ -1423,9 +1526,19 @@ mod tests {
     #[test]
     fn post_search_requires_explicit_freshness_before_caching() {
         let headers = BTreeMap::new();
-        assert!(!cacheable("POST", &headers, Duration::from_secs(300)));
+        assert!(!cacheable(
+            "POST",
+            &headers,
+            Duration::from_secs(300),
+            CacheScope::Anonymous
+        ));
         let headers = BTreeMap::from([("cache-control".to_owned(), "max-age=30".to_owned())]);
-        assert!(cacheable("POST", &headers, Duration::from_secs(300)));
+        assert!(cacheable(
+            "POST",
+            &headers,
+            Duration::from_secs(300),
+            CacheScope::Anonymous
+        ));
     }
 
     #[test]
@@ -1517,7 +1630,7 @@ mod tests {
             let error = client
                 .supporting_json(
                     target,
-                    "attribute-schema",
+                    CacheResource::AttributeSchema,
                     "application/schema+json",
                     &["application/schema+json"],
                     1024,

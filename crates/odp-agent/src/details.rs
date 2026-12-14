@@ -6,7 +6,7 @@ use odp_core::{
 use serde_json::Value;
 use url::Url;
 
-use crate::{AgentError, ServiceClient, schema::resolve_schema};
+use crate::{AgentError, CacheResource, ServiceClient, schema::resolve_schema};
 
 const MAXIMUM_OPENAPI_BYTES: usize = 1_048_576;
 
@@ -80,7 +80,13 @@ impl ServiceClient {
         let mut attribute_schema = None;
         if let Some(reference) = &offering.schema {
             match resolve_https_reference(&reference.url, self.service_origin()) {
-                Ok(target) => match resolve_schema(self, &target, Some(&offering.attributes)).await
+                Ok(target) => match resolve_schema(
+                    self,
+                    &target,
+                    CacheResource::AttributeSchema,
+                    Some(&offering.attributes),
+                )
+                .await
                 {
                     Ok((schema, valid)) => {
                         if valid == Some(false) {
@@ -149,7 +155,11 @@ impl ServiceClient {
                 .and_then(|value| value.schema.as_ref())
             {
                 let target = resolve_https_reference(&reference.url, self.service_origin())?;
-                result.request_schema = Some(resolve_schema(self, &target, None).await?.0);
+                result.request_schema = Some(
+                    resolve_schema(self, &target, CacheResource::ActionRequestSchema, None)
+                        .await?
+                        .0,
+                );
             }
             return Ok(result);
         }
@@ -172,7 +182,7 @@ impl ServiceClient {
         let document = self
             .supporting_json(
                 target,
-                "openapi",
+                CacheResource::OpenApiDocument,
                 "application/vnd.oai.openapi+json;version=3.1, application/json;q=0.9",
                 &["application/vnd.oai.openapi+json", "application/json"],
                 MAXIMUM_OPENAPI_BYTES,
