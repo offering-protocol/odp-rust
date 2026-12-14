@@ -130,6 +130,123 @@ async fn reads_freshness_from_the_directives_the_service_sent() {
     }
 }
 
+#[tokio::test]
+async fn shared_max_age_only_takes_precedence_in_the_anonymous_cache() {
+    for (shared, requests) in [(true, 2), (false, 1)] {
+        let stub = Stub::new(|_| {
+            Ok(with_headers(
+                200,
+                SERVICE_DOCUMENT,
+                ODP_JSON,
+                &[("cache-control", "max-age=600, s-maxage=0")],
+            ))
+        });
+        let client = if shared {
+            client(&stub).with_anonymous_cache_scope()
+        } else {
+            client(&stub).with_cache_partition("test-partition")
+        };
+        client.inspect().await.unwrap();
+        client.inspect().await.unwrap();
+        assert_eq!(stub.count(), requests, "shared cache: {shared}");
+    }
+}
+
+#[tokio::test]
+async fn applies_shared_revalidation_rules_to_service_documents_and_schemas() {
+    const OFFERING: &[u8] = br#"{"id":"plant-1","name":"Plant","odp_version":"1.0","schema":{"url":"https://schemas.example/plant.json"}}"#;
+    const SCHEMA: &[u8] =
+        br#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}"#;
+
+    for schema in [false, true] {
+        for (header, value, next_validator, rejected) in [
+            (
+                "cache-control",
+                "max-age=600, s-maxage=0",
+                Some("\"v1\""),
+                false,
+            ),
+            ("vary", "*", None, false),
+            ("etag", "\"v2\"", None, true),
+        ] {
+            let target = move |url: &str| {
+                if schema {
+                    url == "https://schemas.example/plant.json"
+                } else {
+                    url.ends_with("/.well-known/odp")
+                }
+            };
+            let step = Mutex::new(0);
+            let stub = Stub::new(move |request| {
+                if !target(&request.url) {
+                    return Ok(response(
+                        200,
+                        if request.url.ends_with("/.well-known/odp") {
+                            SERVICE_DOCUMENT
+                        } else {
+                            OFFERING
+                        },
+                        ODP_JSON,
+                    ));
+                }
+                let (body, content_type) = if schema {
+                    (SCHEMA, SCHEMA_JSON)
+                } else {
+                    (SERVICE_DOCUMENT, ODP_JSON)
+                };
+                let mut step = step.lock().unwrap();
+                *step += 1;
+                Ok(match *step {
+                    1 => with_headers(
+                        200,
+                        body,
+                        content_type,
+                        &[("cache-control", "max-age=0"), ("etag", "\"v1\"")],
+                    ),
+                    2 => bare(304, &[(header, value)]),
+                    _ => response(200, body, content_type),
+                })
+            });
+            let client = client(&stub).with_anonymous_cache_scope();
+            for read in 0..3 {
+                let expects_error = rejected && read == 1;
+                if schema {
+                    let details = client.get_offering_details("plant-1").await.unwrap();
+                    assert_eq!(details.attribute_schema.is_none(), expects_error);
+                    assert_eq!(
+                        details
+                            .issues
+                            .iter()
+                            .any(|issue| issue.message.contains("304 confirmed an ETag")),
+                        expects_error
+                    );
+                } else if expects_error {
+                    assert!(matches!(
+                        client.inspect().await,
+                        Err(AgentError::InvalidResponse(message)) if message.contains("304 confirmed an ETag")
+                    ));
+                } else {
+                    client.inspect().await.unwrap();
+                }
+            }
+            let requests: Vec<_> = stub
+                .requests()
+                .into_iter()
+                .filter(|request| target(&request.url))
+                .collect();
+            assert_eq!(requests.len(), 3, "schema={schema}, {header}: {value}");
+            assert_eq!(
+                requests[1].headers.get("if-none-match").map(String::as_str),
+                Some("\"v1\"")
+            );
+            assert_eq!(
+                requests[2].headers.get("if-none-match").map(String::as_str),
+                next_validator
+            );
+        }
+    }
+}
+
 /// A stored response ages by the time it already spent in an intermediary.
 #[tokio::test]
 async fn subtracts_the_age_a_response_arrived_with() {

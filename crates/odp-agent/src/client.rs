@@ -615,29 +615,21 @@ impl ServiceClient {
             )
             .await?;
         if raw.status == 304 {
-            let Some(mut record) = cached else {
+            let Some(record) = cached else {
                 return Err(AgentError::InvalidResponse(
                     "ODP response returned 304 without a cached representation".to_owned(),
                 ));
             };
-            if storage_forbidden(&raw.headers, cache_request.scope) {
-                self.cache
-                    .delete(&cache_request)
-                    .await
-                    .map_err(AgentError::Cache)?;
-                return Ok(Response {
-                    body: record.body,
-                    final_url: record.final_url,
-                    freshness: Freshness::Revalidated,
-                });
-            }
-            record.expires_at = revalidated_expiration(&raw.headers, &record, fallback, now);
-            record.stored_at = now;
-            record.final_url = raw.final_url;
-            self.cache
-                .set(&cache_request, record.clone())
-                .await
-                .map_err(AgentError::Cache)?;
+            let record = self
+                .revalidate(
+                    &cache_request,
+                    record,
+                    &raw.headers,
+                    raw.final_url,
+                    fallback,
+                    now,
+                )
+                .await?;
             return Ok(Response {
                 body: record.body,
                 final_url: record.final_url,
@@ -658,7 +650,12 @@ impl ServiceClient {
                     CacheRecord {
                         body: response.body.clone(),
                         etag: response.headers.get("etag").cloned(),
-                        expires_at: expiration(&response.headers, fallback, now),
+                        expires_at: expiration(
+                            &response.headers,
+                            fallback,
+                            now,
+                            cache_request.scope,
+                        ),
                         final_url: response.final_url.clone(),
                         last_modified: response.headers.get("last-modified").cloned(),
                         status: response.status,
@@ -925,27 +922,22 @@ impl ServiceClient {
                 continue;
             }
             if response.status == 304 {
-                let Some(mut record) = cached.clone() else {
+                let Some(record) = cached else {
                     return Err(AgentError::InvalidResponse(
                         "ODP supporting document returned 304 without a cached representation"
                             .to_owned(),
                     ));
                 };
-                if storage_forbidden(&response.headers, cache_request.scope) {
-                    self.cache
-                        .delete(&cache_request)
-                        .await
-                        .map_err(AgentError::Cache)?;
-                } else {
-                    record.expires_at =
-                        revalidated_expiration(&response.headers, &record, fallback, now);
-                    record.stored_at = now;
-                    record.final_url = current.to_string();
-                    self.cache
-                        .set(&cache_request, record.clone())
-                        .await
-                        .map_err(AgentError::Cache)?;
-                }
+                let record = self
+                    .revalidate(
+                        &cache_request,
+                        record,
+                        &response.headers,
+                        current.to_string(),
+                        fallback,
+                        now,
+                    )
+                    .await?;
                 return supporting_document(&record.body, &record.final_url, resource_class);
             }
             if !(200..300).contains(&response.status) {
@@ -991,7 +983,12 @@ impl ServiceClient {
                         CacheRecord {
                             body: response.body,
                             etag: response.headers.get("etag").cloned(),
-                            expires_at: expiration(&response.headers, fallback, now),
+                            expires_at: expiration(
+                                &response.headers,
+                                fallback,
+                                now,
+                                cache_request.scope,
+                            ),
                             final_url: current.to_string(),
                             last_modified: response.headers.get("last-modified").cloned(),
                             status: response.status,
@@ -1003,6 +1000,43 @@ impl ServiceClient {
             }
             return Ok(document);
         }
+    }
+    async fn revalidate(
+        &self,
+        request: &CacheRequest,
+        mut record: CacheRecord,
+        headers: &BTreeMap<String, String>,
+        final_url: String,
+        fallback: Duration,
+        now: SystemTime,
+    ) -> Result<CacheRecord, AgentError> {
+        if headers
+            .get("etag")
+            .is_some_and(|etag| record.etag.as_ref() != Some(etag))
+        {
+            self.cache
+                .delete(request)
+                .await
+                .map_err(AgentError::Cache)?;
+            return Err(AgentError::InvalidResponse(
+                "ODP 304 confirmed an ETag the cache does not hold".to_owned(),
+            ));
+        }
+        if !supported_vary(headers) || storage_forbidden(headers, request.scope) {
+            self.cache
+                .delete(request)
+                .await
+                .map_err(AgentError::Cache)?;
+            return Ok(record);
+        }
+        record.expires_at = revalidated_expiration(headers, &record, fallback, now, request.scope);
+        record.stored_at = now;
+        record.final_url = final_url;
+        self.cache
+            .set(request, record.clone())
+            .await
+            .map_err(AgentError::Cache)?;
+        Ok(record)
     }
 }
 
@@ -1237,13 +1271,15 @@ fn expiration(
     headers: &BTreeMap<String, String>,
     fallback: Duration,
     now: SystemTime,
+    scope: CacheScope,
 ) -> SystemTime {
     let directives = cache_directives(headers);
     if directives.contains_key("no-cache") {
         return now;
     }
+    let shared_age = scope == CacheScope::Anonymous && directives.contains_key("s-maxage");
     let maximum_age = directives
-        .get("max-age")
+        .get(if shared_age { "s-maxage" } else { "max-age" })
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_secs);
     if let Some(mut duration) = maximum_age {
@@ -1254,6 +1290,9 @@ fn expiration(
             duration = duration.saturating_sub(Duration::from_secs(age));
         }
         return now.checked_add(duration).unwrap_or(now);
+    }
+    if shared_age {
+        return now;
     }
     if let Some(expires) = headers
         .get("expires")
@@ -1269,9 +1308,10 @@ fn revalidated_expiration(
     record: &CacheRecord,
     fallback: Duration,
     now: SystemTime,
+    scope: CacheScope,
 ) -> SystemTime {
-    if has_freshness(headers) {
-        expiration(headers, fallback, now)
+    if has_freshness(headers, scope) {
+        expiration(headers, fallback, now, scope)
     } else {
         let lifetime = record
             .expires_at
@@ -1301,7 +1341,8 @@ fn cacheable(
     }
     let directives = cache_directives(headers);
     let no_cache = directives.contains_key("no-cache");
-    (method == "GET" && (!fallback.is_zero() || no_cache)) || explicit_freshness(headers)
+    (method == "GET" && (!fallback.is_zero() || no_cache))
+        || explicit_freshness(headers, &directives, scope)
 }
 
 fn supported_vary(headers: &BTreeMap<String, String>) -> bool {
@@ -1315,16 +1356,21 @@ fn supported_vary(headers: &BTreeMap<String, String>) -> bool {
     })
 }
 
-fn explicit_freshness(headers: &BTreeMap<String, String>) -> bool {
-    cache_directives(headers).contains_key("max-age") || headers.contains_key("expires")
+fn explicit_freshness(
+    headers: &BTreeMap<String, String>,
+    directives: &BTreeMap<String, String>,
+    scope: CacheScope,
+) -> bool {
+    directives.contains_key("max-age")
+        || (scope == CacheScope::Anonymous && directives.contains_key("s-maxage"))
+        || headers.contains_key("expires")
 }
 
-fn has_freshness(headers: &BTreeMap<String, String>) -> bool {
+fn has_freshness(headers: &BTreeMap<String, String>, scope: CacheScope) -> bool {
     let directives = cache_directives(headers);
-    directives.contains_key("max-age")
-        || directives.contains_key("no-cache")
+    directives.contains_key("no-cache")
         || directives.contains_key("no-store")
-        || headers.contains_key("expires")
+        || explicit_freshness(headers, &directives, scope)
 }
 
 fn cache_directives(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
