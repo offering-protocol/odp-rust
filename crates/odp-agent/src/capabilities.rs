@@ -6,7 +6,7 @@ use odp_core::{
 };
 use url::Url;
 
-use crate::{AgentError, ServiceClient};
+use crate::{AgentError, CacheResource, ServiceClient};
 
 const MAXIMUM_CAPABILITY_PAGES: usize = 16;
 const MAXIMUM_FILTERS: usize = 1_024;
@@ -272,7 +272,7 @@ impl ServiceClient {
             let data = self
                 .linked_odp(
                     target,
-                    self.cache_fallbacks().capabilities,
+                    CacheResource::FilterDefinitions,
                     validate_filter_page,
                 )
                 .await?;
@@ -305,11 +305,7 @@ impl ServiceClient {
                 ));
             }
             let data = self
-                .linked_odp(
-                    target,
-                    self.cache_fallbacks().capabilities,
-                    validate_sort_page,
-                )
+                .linked_odp(target, CacheResource::SortDefinitions, validate_sort_page)
                 .await?;
             let page = parse_sort_definition_page(&normalize_agent_response(&data, "sort-page")?)?;
             values.extend(page.items);

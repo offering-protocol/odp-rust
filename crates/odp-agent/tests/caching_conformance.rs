@@ -2,14 +2,43 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use odp_agent::{AgentError, CacheFallbacks, Freshness, MemoryCache, ServiceClient};
+use async_trait::async_trait;
+use odp_agent::{
+    AgentError, Cache, CacheFallbacks, CacheRecord, CacheRequest, CacheResource, CacheScope,
+    Freshness, MemoryCache, ServiceClient, TraversalOptions,
+};
 use odp_core::Representation;
 use support::{
     ODP_JSON, OFFERING_PAGE, ORIGIN, SCHEMA_JSON, SERVICE_DOCUMENT, Stub, bare, client, response,
     scripted, with_headers,
 };
+
+#[derive(Default)]
+struct RecordingCache {
+    memory: MemoryCache,
+    writes: Mutex<Vec<CacheRequest>>,
+}
+
+#[async_trait]
+impl Cache for RecordingCache {
+    async fn delete(&self, request: &CacheRequest) -> Result<(), String> {
+        self.memory.delete(request).await
+    }
+
+    async fn get(&self, request: &CacheRequest) -> Result<Option<CacheRecord>, String> {
+        self.memory.get(request).await
+    }
+
+    async fn set(&self, request: &CacheRequest, record: CacheRecord) -> Result<(), String> {
+        self.writes.lock().unwrap().push(*request);
+        self.memory.set(request, record).await
+    }
+}
 
 /// CCH-02: a response supplying no freshness is kept for the class's fallback lifetime.
 #[tokio::test]
@@ -203,6 +232,70 @@ async fn drops_an_entry_a_revalidation_told_it_not_to_store() {
     );
 }
 
+#[tokio::test]
+async fn private_service_document_is_cached_only_in_an_isolated_scope() {
+    let stub = Stub::new(|_| {
+        Ok(with_headers(
+            200,
+            SERVICE_DOCUMENT,
+            ODP_JSON,
+            &[("cache-control", "private, max-age=600")],
+        ))
+    });
+    let cache = Arc::new(MemoryCache::new());
+    for _ in 0..2 {
+        let read = client(&stub)
+            .with_cache(cache.clone())
+            .with_anonymous_cache_scope()
+            .inspect()
+            .await
+            .unwrap();
+        assert_eq!(read.freshness, Freshness::Fetched);
+    }
+    assert!(cache.is_empty());
+    let isolated = client(&stub).with_cache(cache);
+    isolated.inspect().await.unwrap();
+    assert_eq!(
+        isolated.inspect().await.unwrap().freshness,
+        Freshness::Fresh
+    );
+}
+
+#[tokio::test]
+async fn private_revalidation_evicts_an_anonymous_service_document() {
+    let stub = scripted(vec![
+        with_headers(
+            200,
+            SERVICE_DOCUMENT,
+            ODP_JSON,
+            &[("cache-control", "max-age=0"), ("etag", "\"v1\"")],
+        ),
+        bare(304, &[("cache-control", "private, max-age=600")]),
+        response(200, SERVICE_DOCUMENT, ODP_JSON),
+    ]);
+    let cache = Arc::new(MemoryCache::new());
+    let open = || {
+        client(&stub)
+            .with_cache(cache.clone())
+            .with_anonymous_cache_scope()
+    };
+    assert_eq!(
+        open().inspect().await.unwrap().freshness,
+        Freshness::Fetched
+    );
+    assert_eq!(
+        open().inspect().await.unwrap().freshness,
+        Freshness::Revalidated
+    );
+    assert!(stub.last().headers.contains_key("if-none-match"));
+    assert!(cache.is_empty());
+    assert_eq!(
+        open().inspect().await.unwrap().freshness,
+        Freshness::Fetched
+    );
+    assert!(!stub.last().headers.contains_key("if-none-match"));
+}
+
 /// A 304 for something the Agent never stored describes nothing it can serve.
 #[tokio::test]
 async fn refuses_a_revalidation_of_something_it_never_stored() {
@@ -280,23 +373,43 @@ async fn keeps_each_language_in_its_own_entry() {
 /// CCH-05/06: an authenticated representation is never reused for another context.
 #[tokio::test]
 async fn partitions_every_authentication_context() {
-    let stub = Stub::serving(OFFERING_PAGE);
-    let cache = Arc::new(MemoryCache::new());
-    let anonymous = client(&stub).with_cache(cache.clone());
-    let authenticated = client(&stub)
-        .with_cache(cache.clone())
-        .with_cache_partition("bearer-abc");
+    let cache = Arc::new(RecordingCache::default());
+    for (partition, name) in [
+        (None, "Public plants"),
+        (Some("account-a"), "Account A plants"),
+        (Some("account-b"), "Account B plants"),
+    ] {
+        let mut document = serde_json::from_slice::<serde_json::Value>(SERVICE_DOCUMENT).unwrap();
+        document["name"] = name.into();
+        let body = serde_json::to_vec(&document).unwrap();
+        let stub = Stub::new(move |_| Ok(response(200, &body, ODP_JSON)));
+        let open = || {
+            let client = client(&stub).with_cache(cache.clone());
+            match partition {
+                Some(label) => client.with_cache_partition(label),
+                None => client.with_anonymous_cache_scope(),
+            }
+        };
 
-    anonymous.inspect().await.unwrap();
-    assert_eq!(
-        authenticated.inspect().await.unwrap().freshness,
-        Freshness::Fetched,
-        "the anonymous entry did not answer for the authenticated context"
-    );
-    assert_eq!(
-        anonymous.inspect().await.unwrap().freshness,
-        Freshness::Fresh
-    );
+        let fetched = open().inspect().await.unwrap();
+        assert_eq!(fetched.freshness, Freshness::Fetched);
+        assert_eq!(fetched.document.name, name);
+        let cached = open().inspect().await.unwrap();
+        assert_eq!(cached.freshness, Freshness::Fresh);
+        assert_eq!(cached.document.name, name);
+        assert_eq!(stub.count(), 1);
+    }
+    let writes = cache.writes.lock().unwrap();
+    let [public, first, second] = writes.as_slice() else {
+        panic!("expected one write per access context");
+    };
+    assert_eq!(public.scope, CacheScope::Anonymous);
+    assert!(matches!(first.scope, CacheScope::Isolated(_)));
+    assert!(matches!(second.scope, CacheScope::Isolated(_)));
+    assert_ne!(first.scope, second.scope);
+    assert_ne!(public.key, first.key);
+    assert_ne!(public.key, second.key);
+    assert_ne!(first.key, second.key);
 }
 
 #[tokio::test]
@@ -344,6 +457,53 @@ async fn manual_continuations_do_not_assume_catalog_freshness() {
     assert_eq!(stub.catalog_requests().len(), 2);
 }
 
+#[tokio::test]
+async fn cache_adapter_distinguishes_search_and_continuation_resources() {
+    const NEXT: &str = "/odp/results?cursor=next";
+    let stub = Stub::new(|request| {
+        let body: &[u8] = if request.url.ends_with("/.well-known/odp") {
+            SERVICE_DOCUMENT
+        } else if request.method == "POST" {
+            br#"{"items":[{"id":"plant-1","name":"Rubber Plant"}],"next":"/odp/results?cursor=next","odp_version":"1.0"}"#
+        } else {
+            assert!(request.url.ends_with(NEXT));
+            br#"{"items":[],"odp_version":"1.0"}"#
+        };
+        Ok(with_headers(
+            200,
+            body,
+            ODP_JSON,
+            &[("cache-control", "max-age=600")],
+        ))
+    });
+    let cache = Arc::new(RecordingCache::default());
+    let client = client(&stub).with_cache(cache.clone());
+    let request = odp_core::OfferingSearchRequest {
+        odp_version: "1.0".to_owned(),
+        query: "plants".to_owned(),
+        ..Default::default()
+    };
+
+    let offerings = client
+        .search_all_offerings(&request, Representation::Terse, TraversalOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(offerings.len(), 1);
+    client.continue_offerings(NEXT).await.unwrap();
+    client.continue_collections(NEXT).await.unwrap();
+    assert_eq!(stub.catalog_requests().len(), 3);
+
+    let writes = cache.writes.lock().unwrap();
+    let [service, search, offerings, collections] = writes.as_slice() else {
+        panic!("expected service, search, and two continuation writes");
+    };
+    assert_eq!(service.resource, CacheResource::ServiceDocument);
+    assert_eq!(search.resource, CacheResource::OfferingSearch);
+    assert_eq!(offerings.resource, CacheResource::OfferingContinuation);
+    assert_eq!(collections.resource, CacheResource::CollectionContinuation);
+    assert_ne!(offerings.key, collections.key);
+}
+
 /// The same partitioning covers supporting documents, which are fetched on their own path.
 #[tokio::test]
 async fn partitions_supporting_documents_too() {
@@ -364,7 +524,9 @@ async fn partitions_supporting_documents_too() {
         })
     });
     let cache = Arc::new(MemoryCache::new());
-    let anonymous = client(&stub).with_cache(cache.clone());
+    let anonymous = client(&stub)
+        .with_cache(cache.clone())
+        .with_anonymous_cache_scope();
     let authenticated = client(&stub)
         .with_cache(cache.clone())
         .with_cache_partition("bearer-abc");
@@ -411,6 +573,51 @@ async fn keeps_an_attribute_schema_for_its_fallback_lifetime() {
         before,
         "the schema was stored, not refetched"
     );
+}
+
+#[tokio::test]
+async fn private_supporting_responses_are_never_reused_across_anonymous_clients() {
+    const SCHEMA: &[u8] =
+        br#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}"#;
+    const OFFERING: &[u8] = br#"{"id":"plant-1","name":"Plant","odp_version":"1.0","schema":{"url":"https://schemas.example/plant.json"}}"#;
+    for revalidate in [false, true] {
+        let stub = Stub::new(move |request| {
+            Ok(if request.url.ends_with("/.well-known/odp") {
+                response(200, SERVICE_DOCUMENT, ODP_JSON)
+            } else if request.url.contains("schemas.example") {
+                if request.headers.contains_key("if-none-match") {
+                    assert!(revalidate);
+                    bare(304, &[("cache-control", "private, max-age=600")])
+                } else {
+                    let directive = if revalidate {
+                        "max-age=0"
+                    } else {
+                        "private, max-age=600"
+                    };
+                    with_headers(
+                        200,
+                        SCHEMA,
+                        SCHEMA_JSON,
+                        &[("cache-control", directive), ("etag", "\"v1\"")],
+                    )
+                }
+            } else {
+                response(200, OFFERING, ODP_JSON)
+            })
+        });
+        let cache = Arc::new(MemoryCache::new());
+        for _ in 0..3 {
+            let details = client(&stub)
+                .with_cache(cache.clone())
+                .with_anonymous_cache_scope()
+                .get_offering_details("plant-1")
+                .await
+                .unwrap();
+            assert!(details.attribute_schema.is_some());
+        }
+        assert_eq!(schema_fetches(&stub), 3);
+        assert_eq!(stub.last().headers.get("if-none-match"), None);
+    }
 }
 
 /// A search describes one request, so a second identical search asks the Service again.
