@@ -57,7 +57,7 @@ async fn malformed_identifiers_are_not_repaired_during_bundling() {
 }
 
 #[tokio::test]
-async fn revalidates_a_redirected_schema_at_its_final_url() {
+async fn revisits_the_source_before_revalidating_a_redirected_schema() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = AtomicUsize::new(0);
     let stub = serving(move |url| match url {
@@ -87,7 +87,7 @@ async fn revalidates_a_redirected_schema_at_its_final_url() {
             .iter()
             .filter(|r| r.url == "https://schemas.example/root.json")
             .count(),
-        1
+        2
     );
 }
 
@@ -617,5 +617,68 @@ impl odp_directory::Transport for Refusing {
         Err(TransportError {
             message: "refused".to_owned(),
         })
+    }
+}
+
+#[path = "support/wire.rs"]
+mod wire;
+
+#[tokio::test]
+async fn redirect_chain_bounds_schema_reuse_and_scopes_validators() {
+    for policy in ["no-store", "private", "max-age=0", "max-age=600"] {
+        let server = wire::Wire::new(move |i| match i % 3 {
+            0 => wire::response(
+                302,
+                "Location: /via\r\nCache-Control: max-age=600\r\n",
+                "",
+                false,
+            ),
+            1 => {
+                let target = if i == 1 { "a" } else { "b" };
+                wire::response(
+                    302,
+                    &format!("Location: /{target}\r\nCache-Control: {policy}\r\n"),
+                    "",
+                    false,
+                )
+            }
+            _ => {
+                let title = if i == 2 { "A" } else { "B" };
+                wire::response(200,"Cache-Control: max-age=600\r\nETag: v1\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+                        &format!(r#"{{"$schema":"{DIALECT}","title":"{title}","type":"object"}}"#),false)
+                        .replace("application/json", SCHEMA_JSON)
+            }
+        });
+        let stub = serving(|_| panic!("expected the supporting transport"));
+        let cache = Arc::new(odp_agent::MemoryCache::new());
+        let client = client(&stub)
+            .with_anonymous_cache_scope()
+            .with_cache(cache.clone())
+            .with_supporting_transport(server.clone());
+        let fresh = policy == "max-age=600";
+        for expected in ["A", if fresh { "A" } else { "B" }] {
+            let details = client.get_offering_details("plant-1").await.unwrap();
+            assert!(details.issues.is_empty(), "{:?}", details.issues);
+            assert_eq!(details.attribute_schema.unwrap()["title"], expected);
+            assert_eq!(
+                cache.len(),
+                if matches!(policy, "private" | "no-store") {
+                    2
+                } else {
+                    3
+                }
+            );
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), if fresh { 3 } else { 6 });
+        if !fresh {
+            assert!(requests[3].starts_with("get /root.json "));
+            assert!(requests[5].starts_with("get /b "));
+            assert!(
+                requests[3..]
+                    .iter()
+                    .all(|r| !r.contains("if-none-match") && !r.contains("if-modified-since"))
+            );
+        }
     }
 }

@@ -176,3 +176,208 @@ async fn refuses_to_resolve_an_action_the_offering_does_not_describe() {
         .unwrap_err();
     assert!(matches!(error, AgentError::InvalidRequest(_)), "{error}");
 }
+
+#[path = "support/wire.rs"]
+mod wire;
+
+use odp_agent::ServiceClient;
+use wire::Wire;
+
+const SPEC: &str = r#"{"openapi":"3.1.0","info":{"title":"Plants","version":"1"},"paths":{"/buy":{"post":{"operationId":"purchasePlant"}}}}"#;
+
+fn wire_client(wire: &std::sync::Arc<Wire>) -> ServiceClient {
+    client(&serving(
+        DOCUMENT_WITH_OPENAPI,
+        OPENAPI_OFFERING,
+        vec![],
+        OPENAPI_JSON,
+    ))
+    .with_anonymous_cache_scope()
+    .with_supporting_transport(wire.clone())
+}
+
+#[tokio::test]
+async fn classifies_bounded_action_documents_without_invocation() {
+    const LIMIT: usize = 1_048_576;
+    for streamed in [false, true] {
+        for size in [LIMIT, LIMIT + 1, 9_389_147] {
+            let server = Wire::new(move |_| {
+                wire::response(
+                    200,
+                    "Cache-Control: max-age=600\r\n",
+                    &format!("{SPEC}{}", " ".repeat(size - SPEC.len())),
+                    streamed,
+                )
+            });
+            let client = wire_client(&server);
+            for _ in 0..2 {
+                let result = client.resolve_action("plant-1", "buy").await;
+                if size == LIMIT {
+                    assert!(result.unwrap().operation.is_some());
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(AgentError::ResponseTooLarge { limit: LIMIT })
+                    ));
+                }
+            }
+            let requests = server.requests();
+            assert_eq!(requests.len(), if size == LIMIT { 1 } else { 2 });
+            assert!(requests.iter().all(|r| r.starts_with("get /openapi.json ")));
+        }
+        for status in [401, 402, 429] {
+            for size in [16_384, 16_385] {
+                let server =
+                    Wire::new(move |_| wire::response(status, "", &"x".repeat(size), streamed));
+                let error = wire_client(&server)
+                    .resolve_action("plant-1", "buy")
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, AgentError::Request { status: code, ref message } if code == status && !message.contains("xxx"))
+                );
+                assert_eq!(server.requests().len(), 1);
+            }
+        }
+    }
+    let server = Wire::new(|_| String::new());
+    assert!(matches!(
+        wire_client(&server).resolve_action("plant-1", "buy").await,
+        Err(AgentError::Transport(_))
+    ));
+    assert_eq!(server.requests().len(), 1);
+    let server = Wire::new(|_| wire::response(200, "", "{", false));
+    assert!(matches!(
+        wire_client(&server).resolve_action("plant-1", "buy").await,
+        Err(AgentError::InvalidResponse(_) | AgentError::Parse(_))
+    ));
+}
+
+#[tokio::test]
+async fn repeated_cache_fields_restrict_storage_and_revalidation() {
+    for restriction in ["no-store", "private"] {
+        for (first, second) in [(restriction, "max-age=600"), ("max-age=600", restriction)] {
+            for status in [200, 304] {
+                let server = Wire::new(move |i| {
+                    if status == 304 && i == 0 {
+                        return wire::response(
+                            200,
+                            "Cache-Control: max-age=0\r\nETag: v1\r\n",
+                            SPEC,
+                            false,
+                        );
+                    }
+                    if i == usize::from(status == 304) {
+                        return wire::response(
+                            status,
+                            &format!(
+                                "Cache-Control: {first}\r\nCache-Control: {second}\r\nETag: v1\r\n"
+                            ),
+                            if status == 304 { "" } else { SPEC },
+                            false,
+                        );
+                    }
+                    wire::response(200, "Cache-Control: max-age=600\r\n", SPEC, false)
+                });
+                let client = wire_client(&server);
+                let count = 2 + usize::from(status == 304);
+                for _ in 0..=count {
+                    client.resolve_action("plant-1", "buy").await.unwrap();
+                }
+                let requests = server.requests();
+                assert_eq!(requests.len(), count);
+                if status == 304 {
+                    assert!(requests[1].contains("if-none-match: v1"));
+                }
+                assert!(!requests[count - 1].contains("if-none-match"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn redirected_openapi_preserves_server_declarations() {
+    let server = Wire::new(|i| {
+        if i == 0 {
+            wire::response(302, "Location: /spec/openapi.json\r\n", "", false)
+        } else {
+            let spec = SPEC.replace(
+                r#""paths""#,
+                r#""servers":[{"url":"./orders"},{"url":"https://plants.example/shop"}],"paths""#,
+            );
+            wire::response(200, "", &spec, false)
+        }
+    });
+    let result = wire_client(&server)
+        .resolve_action("plant-1", "buy")
+        .await
+        .unwrap();
+    let document = result.openapi_document.unwrap();
+    assert_eq!(document["servers"][0]["url"], "./orders");
+    assert_eq!(document["servers"][1]["url"], "https://plants.example/shop");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].starts_with("get /spec/openapi.json "));
+}
+
+#[tokio::test]
+async fn revalidation_cannot_extend_a_redirect() {
+    let server = Wire::new(|i| match i {
+        0 | 2 | 4 => wire::response(
+            302,
+            "Location: /a\r\nCache-Control: max-age=0\r\n",
+            "",
+            false,
+        ),
+        1 => wire::response(
+            200,
+            "ETag: v1\r\nCache-Control: max-age=600\r\n",
+            SPEC,
+            false,
+        ),
+        _ => wire::response(304, "Cache-Control: max-age=600\r\n", "", false),
+    });
+    let client = wire_client(&server);
+    for _ in 0..3 {
+        client.resolve_action("plant-1", "buy").await.unwrap();
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6);
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(request.contains("if-none-match: v1"), matches!(i, 3 | 5));
+    }
+}
+
+#[tokio::test]
+async fn standalone_reads_preserve_error_status_and_body_boundaries() {
+    use odp_directory::{ExchangeError, HttpRequest, Transport};
+    for streamed in [false, true] {
+        for status in [401, 402, 429] {
+            for size in [16_384, 16_385] {
+                let server =
+                    Wire::new(move |_| wire::response(status, "", &"x".repeat(size), streamed));
+                let result = server
+                    .send_limited_classified(
+                        HttpRequest {
+                            body: vec![],
+                            headers: Default::default(),
+                            method: "GET".into(),
+                            url: "https://plants.example/openapi.json".into(),
+                        },
+                        4 * 1024 * 1024,
+                    )
+                    .await;
+                if size == 16_384 {
+                    let response = result.unwrap();
+                    assert_eq!(response.status, status);
+                    assert_eq!(response.body.len(), size);
+                } else {
+                    assert!(
+                        matches!(result, Err(ExchangeError::TooLarge { status: code, limit: 16_384, declared, .. }) if code == status && declared != streamed)
+                    );
+                }
+                assert_eq!(server.requests().len(), 1);
+            }
+        }
+    }
+}

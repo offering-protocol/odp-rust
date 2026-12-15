@@ -851,7 +851,7 @@ async fn replaces_an_entry_it_already_holds() {
     assert_eq!(client.inspect().await.unwrap().freshness, Freshness::Fresh);
 }
 
-/// CCH-05: a document reached through a redirect is revalidated where it was actually found.
+/// CCH-05: a redirect with no explicit freshness is revisited before target revalidation.
 #[tokio::test]
 async fn revalidates_a_document_where_the_redirect_left_it() {
     let stub = Stub::new(|request| {
@@ -879,12 +879,11 @@ async fn revalidates_a_document_where_the_redirect_left_it() {
     let last = stub.last();
     assert_eq!(last.url, "https://plants.example/odp/document");
     assert!(
-        !stub
-            .requests()
+        stub.requests()
             .iter()
             .skip(2)
             .any(|request| request.url.ends_with("/.well-known/odp")),
-        "the redirect was not walked a second time"
+        "expected a second source lookup"
     );
 }
 

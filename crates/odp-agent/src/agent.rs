@@ -3,10 +3,10 @@ use std::sync::Arc;
 use futures::{StreamExt, stream};
 use odp_core::{Offering, OfferingSearchRequest, Representation};
 use odp_directory::{
-    DirectoryClient, DirectoryService, Environment, IterationOptions, SearchRequest,
+    DirectoryClient, DirectoryError, DirectoryService, Environment, IterationOptions, SearchRequest,
 };
 
-use crate::{AgentError, ServiceClient, TraversalOptions};
+use crate::{AgentError, OfferingSearchResult, ServiceClient, TraversalOptions};
 
 pub trait ServiceClientFactory: Send + Sync {
     fn create(&self, service: &DirectoryService) -> Result<ServiceClient, AgentError>;
@@ -36,6 +36,24 @@ pub struct DiscoveryEvent {
     pub service: DirectoryService,
 }
 
+#[derive(Debug)]
+pub struct ServiceSearchResult {
+    pub service: DirectoryService,
+    pub result: Result<OfferingSearchResult, AgentError>,
+}
+
+impl From<DirectoryError> for AgentError {
+    fn from(error: DirectoryError) -> Self {
+        match error {
+            DirectoryError::ResponseTooLarge { limit } => Self::ResponseTooLarge { limit },
+            DirectoryError::Request {
+                status, message, ..
+            } => Self::Request { status, message },
+            other => Self::Directory(other.to_string()),
+        }
+    }
+}
+
 pub struct Agent {
     directory: DirectoryClient,
     factory: Arc<dyn ServiceClientFactory>,
@@ -43,8 +61,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(environment: Environment) -> Result<Self, AgentError> {
-        let directory = DirectoryClient::new(environment)
-            .map_err(|error| AgentError::Directory(error.to_string()))?;
+        let directory = DirectoryClient::new(environment)?;
         Ok(Self {
             directory,
             factory: Arc::new(DefaultServiceClientFactory),
@@ -66,6 +83,33 @@ impl Agent {
         &self,
         request: &FederatedSearchRequest,
     ) -> Result<Vec<DiscoveryEvent>, AgentError> {
+        Ok(self
+            .search_offerings_by_service(request)
+            .await?
+            .into_iter()
+            .flat_map(|ServiceSearchResult { service, result }| match result {
+                Ok(offerings) => offerings
+                    .items
+                    .into_iter()
+                    .map(|offering| DiscoveryEvent {
+                        issue: None,
+                        offering: Some(offering),
+                        service: service.clone(),
+                    })
+                    .collect(),
+                Err(error) => vec![DiscoveryEvent {
+                    issue: Some(error.to_string()),
+                    offering: None,
+                    service,
+                }],
+            })
+            .collect())
+    }
+
+    pub async fn search_offerings_by_service(
+        &self,
+        request: &FederatedSearchRequest,
+    ) -> Result<Vec<ServiceSearchResult>, AgentError> {
         let maximum_services = bounded(request.max_services, 10, 100, "max_services")?;
         let maximum_offerings = bounded(
             request.max_offerings_per_service,
@@ -83,8 +127,7 @@ impl Agent {
                     max_pages: 0,
                 },
             )
-            .await
-            .map_err(|error| AgentError::Directory(error.to_string()))?;
+            .await?;
         let offerings = request.offerings.clone();
         let factory = &self.factory;
         let results = stream::iter(services.into_iter().map(|service| {
@@ -92,30 +135,13 @@ impl Agent {
             async move {
                 let result =
                     search_service(factory.as_ref(), &service, &offerings, maximum_offerings).await;
-                (service, result)
+                ServiceSearchResult { service, result }
             }
         }))
         .buffered(concurrency)
         .collect::<Vec<_>>()
         .await;
-        Ok(results
-            .into_iter()
-            .flat_map(|(service, result)| match result {
-                Ok(offerings) => offerings
-                    .into_iter()
-                    .map(|offering| DiscoveryEvent {
-                        issue: None,
-                        offering: Some(offering),
-                        service: service.clone(),
-                    })
-                    .collect(),
-                Err(error) => vec![DiscoveryEvent {
-                    issue: Some(error.to_string()),
-                    offering: None,
-                    service,
-                }],
-            })
-            .collect())
+        Ok(results)
     }
 }
 
@@ -124,7 +150,7 @@ async fn search_service(
     service: &DirectoryService,
     request: &OfferingSearchRequest,
     maximum: usize,
-) -> Result<Vec<Offering>, AgentError> {
+) -> Result<OfferingSearchResult, AgentError> {
     let client = factory.create(service)?;
     let traversal = TraversalOptions {
         max_items: maximum,
@@ -132,12 +158,16 @@ async fn search_service(
     };
     if has_search(request) {
         client
-            .search_all_offerings(request, Representation::Terse, traversal)
+            .search_all_offerings_with_refinements(request, Representation::Terse, traversal)
             .await
     } else {
-        client
+        let items = client
             .list_all_offerings(Representation::Terse, 0, traversal)
-            .await
+            .await?;
+        Ok(OfferingSearchResult {
+            items,
+            refinements: Vec::new(),
+        })
     }
 }
 
@@ -186,6 +216,27 @@ mod tests {
             if request.url.ends_with("/.well-known/odp") {
                 return Ok(odp_response(br#"{"description":"Plants","http":{"endpoint_base":"/odp"},"language":"en","localizations":["en"],"name":"Plants","odp_version":"1.0","operations":[{"authentication":"not-required","name":"get-offering"},{"authentication":"not-required","name":"list-offerings"},{"authentication":"not-required","name":"search-offerings"}]}"#));
             }
+            if request.url.ends_with("?cursor=a%2Fb") {
+                return Ok(odp_response(br#"{"items":[{"id":"extra","name":"Extra"},{"id":"third","name":"Third"}],"odp_version":"1.0"}"#));
+            }
+            if request.method == "POST"
+                && serde_json::from_slice::<OfferingSearchRequest>(&request.body)
+                    .unwrap()
+                    .refinements
+                    == ["available"]
+            {
+                let (value, count) = if request.url.starts_with("https://one.example") {
+                    (serde_json::json!(true), 40)
+                } else {
+                    (serde_json::json!("true"), 70)
+                };
+                let page = serde_json::json!({
+                    "odp_version":"1.0", "items":[{"id":"plant","name":"Plant"}],
+                    "next":"/odp/offerings/search?cursor=a%2Fb",
+                    "refinements":[{"filter_id":"available","values":[{"value":value,"count":count}]}]
+                });
+                return Ok(odp_response(&serde_json::to_vec(&page).unwrap()));
+            }
             let id = if request.url.starts_with("https://one.example") {
                 "one"
             } else {
@@ -225,6 +276,46 @@ mod tests {
             )]),
             status: 200,
         }
+    }
+
+    #[tokio::test]
+    async fn retains_each_services_initial_groups_across_bounded_traversal() {
+        let directory =
+            DirectoryClient::with_transport(Environment::Production, Arc::new(DirectoryTransport));
+        let agent = Agent::with_clients(directory, Arc::new(Factory));
+        let request = FederatedSearchRequest {
+            max_offerings_per_service: 2,
+            offerings: OfferingSearchRequest {
+                refinements: vec!["available".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let results = agent.search_offerings_by_service(&request).await.unwrap();
+        assert_eq!(results.len(), 2);
+        for (service, (name, value, count)) in results.into_iter().zip([
+            ("One", serde_json::json!(true), 40),
+            ("Two", serde_json::json!("true"), 70),
+        ]) {
+            assert_eq!(service.service.name, name);
+            let result = service.result.unwrap();
+            assert_eq!(result.items.len(), 2);
+            assert_eq!(result.items[1].id, "extra");
+            assert_eq!(result.refinements.len(), 1);
+            let group = &result.refinements[0];
+            assert_eq!(group.filter_id, "available");
+            assert_eq!(group.values.len(), 1);
+            assert_eq!(group.values[0].value, value);
+            assert_eq!(group.values[0].count, count);
+        }
+        assert_eq!(
+            agent
+                .search_offerings_across_services(&request)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
     }
 
     #[tokio::test]
@@ -287,6 +378,12 @@ mod tests {
         let directory =
             DirectoryClient::with_transport(Environment::Production, Arc::new(DirectoryTransport));
         let agent = Agent::with_clients(directory, Arc::new(HalfBroken));
+        let results = agent
+            .search_offerings_by_service(&FederatedSearchRequest::default())
+            .await
+            .unwrap();
+        assert!(results[0].result.is_err());
+        assert!(results[1].result.as_ref().unwrap().refinements.is_empty());
         let events = agent
             .search_offerings_across_services(&FederatedSearchRequest::default())
             .await

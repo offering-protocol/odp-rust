@@ -6,6 +6,22 @@ This crate owns fixed production and sandbox Directory access, validated Service
 facets, suggestions, and opaque continuation traversal. Its asynchronous client provides a
 Rustls-backed HTTP transport and permits callers to inject a compatible transport.
 
+`ReqwestTransport::send` reads up to 2 MiB. Use `Transport::send_limited_classified` for an explicit
+limit up to 4 MiB, or `Transport::send_to_classified` for pinned addresses. HTTP error bodies are
+limited to the smaller of the requested limit and 16,384 bytes. `ExchangeError::TooLarge` retains
+the HTTP status, headers, effective limit and whether the declared length triggered rejection. For an error
+status, handle the status without retrying the request. `ExchangeError::Transport` carries other
+transport failures. The default `send_directory` delegates to `send`. The default classified methods
+for bounded and pinned reads delegate to `send_limited` and `send_to`. Adapters that discard
+a body must override the corresponding methods to report typed overflow.
+
+The built-in `send`, `send_limited` and `send_to` return a transport error for oversized or
+interrupted bodies at any status. A successful read of an empty body yields an empty vector.
+Classified reads preserve the status and headers in `ExchangeError::BodyRead` when a read fails
+after headers arrive. Directory searches report HTTP errors as `DirectoryError::Request` even if
+the body is unavailable. Oversized successful responses produce `DirectoryError::ResponseTooLarge { limit }`.
+A custom transport returning only a `TransportError` cannot convey a known HTTP status.
+
 Use `Environment::Production` for `https://directory.offeringprotocol.org` or `Environment::Sandbox` for
 `https://sandbox.inflowpay.ai`. These are the only Directory origins accepted by the client.
 
