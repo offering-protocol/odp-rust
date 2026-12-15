@@ -44,17 +44,17 @@ An Agent that searches the Directory and navigates Service catalogs uses:
 
 ```toml
 [dependencies]
-odp-agent = "0.5.2"
-odp-core = "0.5.2"
-odp-directory = "0.5.2"
+odp-agent = "0.6.0"
+odp-core = "0.6.0"
+odp-directory = "0.6.0"
 ```
 
 A Service that publishes its own catalog uses:
 
 ```toml
 [dependencies]
-odp-core = "0.5.2"
-odp-service = "0.5.2"
+odp-core = "0.6.0"
+odp-service = "0.6.0"
 ```
 
 Declare only the crates whose public types the application names. The individual crate guides
