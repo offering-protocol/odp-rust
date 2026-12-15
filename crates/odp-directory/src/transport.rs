@@ -9,12 +9,8 @@ use thiserror::Error;
 /// task for as long as the peer cares to keep it.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The most any ODP response may weigh, whatever it is.
-///
-/// Every caller applies its own tighter limit (ERR-21), but those are applied to a body already in
-/// memory. This one is applied while reading, so a peer that answers with an endless body is cut
-/// off rather than allowed to exhaust the process.
-const MAXIMUM_TRANSPORT_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_TRANSPORT_BYTES: usize = 2 * 1024 * 1024;
+const MAXIMUM_TRANSPORT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpRequest {
@@ -37,6 +33,41 @@ pub struct TransportError {
     pub message: String,
 }
 
+#[derive(Debug, Error)]
+pub enum ExchangeError {
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    #[error("HTTP {status} response body could not be read")]
+    BodyRead {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        source: TransportError,
+    },
+    #[error("HTTP {status} response exceeds the transport limit of {limit} bytes")]
+    TooLarge {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        limit: usize,
+        declared: bool,
+    },
+}
+
+impl ExchangeError {
+    fn legacy(self) -> TransportError {
+        match self {
+            Self::Transport(error) | Self::BodyRead { source: error, .. } => error,
+            Self::TooLarge { declared, .. } => TransportError {
+                message: if declared {
+                    "ODP response declares more than the transport will read"
+                } else {
+                    "ODP response exceeds what the transport will read"
+                }
+                .to_owned(),
+            },
+        }
+    }
+}
+
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError>;
@@ -47,11 +78,37 @@ pub trait Transport: Send + Sync {
         maximum_bytes: usize,
     ) -> Result<HttpResponse, TransportError> {
         let response = self.send(request).await?;
-        check_size(
-            response.body.len(),
-            response_limit(response.status, maximum_bytes),
-        )?;
+        let limit = response_limit(response.status, maximum_bytes);
+        if response.body.len() > limit {
+            return Err(TransportError {
+                message: format!("Response exceeds its byte limit of {limit} bytes"),
+            });
+        }
         Ok(response)
+    }
+
+    /// Directory reads use the adapter's ordinary send path unless it supports classified reads.
+    async fn send_directory(&self, request: HttpRequest) -> Result<HttpResponse, ExchangeError> {
+        Ok(self.send(request).await?)
+    }
+
+    /// Preserves typed failures when supported by the adapter. Legacy errors remain opaque.
+    async fn send_limited_classified(
+        &self,
+        request: HttpRequest,
+        maximum_bytes: usize,
+    ) -> Result<HttpResponse, ExchangeError> {
+        Ok(self.send_limited(request, maximum_bytes).await?)
+    }
+
+    /// Pinned counterpart of [Transport::send_limited_classified].
+    async fn send_to_classified(
+        &self,
+        request: HttpRequest,
+        addresses: &[SocketAddr],
+        maximum_bytes: usize,
+    ) -> Result<HttpResponse, ExchangeError> {
+        Ok(self.send_to(request, addresses, maximum_bytes).await?)
     }
 
     /// Connects only to the supplied addresses, without a proxy or a second DNS lookup.
@@ -95,7 +152,7 @@ impl ReqwestTransport {
 #[async_trait]
 impl Transport for ReqwestTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.send_limited(request, MAXIMUM_TRANSPORT_BYTES).await
+        self.send_limited(request, DEFAULT_TRANSPORT_BYTES).await
     }
 
     async fn send_limited(
@@ -103,6 +160,21 @@ impl Transport for ReqwestTransport {
         request: HttpRequest,
         maximum_bytes: usize,
     ) -> Result<HttpResponse, TransportError> {
+        self.send_limited_classified(request, maximum_bytes)
+            .await
+            .map_err(ExchangeError::legacy)
+    }
+
+    async fn send_directory(&self, request: HttpRequest) -> Result<HttpResponse, ExchangeError> {
+        self.send_limited_classified(request, crate::MAXIMUM_DIRECTORY_RESPONSE_BYTES)
+            .await
+    }
+
+    async fn send_limited_classified(
+        &self,
+        request: HttpRequest,
+        maximum_bytes: usize,
+    ) -> Result<HttpResponse, ExchangeError> {
         exchange(&self.client, request, maximum_bytes, None).await
     }
 
@@ -112,6 +184,17 @@ impl Transport for ReqwestTransport {
         addresses: &[SocketAddr],
         maximum_bytes: usize,
     ) -> Result<HttpResponse, TransportError> {
+        self.send_to_classified(request, addresses, maximum_bytes)
+            .await
+            .map_err(ExchangeError::legacy)
+    }
+
+    async fn send_to_classified(
+        &self,
+        request: HttpRequest,
+        addresses: &[SocketAddr],
+        maximum_bytes: usize,
+    ) -> Result<HttpResponse, ExchangeError> {
         let url = reqwest::Url::parse(&request.url).map_err(|error| TransportError {
             message: error.to_string(),
         })?;
@@ -121,7 +204,8 @@ impl Transport for ReqwestTransport {
         if addresses.is_empty() {
             return Err(TransportError {
                 message: "Missing pinned destination addresses".to_owned(),
-            });
+            }
+            .into());
         }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -142,7 +226,7 @@ async fn exchange(
     request: HttpRequest,
     maximum_bytes: usize,
     addresses: Option<&[SocketAddr]>,
-) -> Result<HttpResponse, TransportError> {
+) -> Result<HttpResponse, ExchangeError> {
     let method =
         reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|error| TransportError {
             message: error.to_string(),
@@ -162,36 +246,56 @@ async fn exchange(
     }) {
         return Err(TransportError {
             message: "Connected peer is not a pinned destination".to_owned(),
-        });
+        }
+        .into());
     }
     let maximum_bytes = response_limit(status, maximum_bytes.min(MAXIMUM_TRANSPORT_BYTES));
-    let headers = response
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
-        })
-        .collect();
+    let mut headers = BTreeMap::<String, String>::new();
+    for (name, value) in response.headers() {
+        let Ok(value) = value.to_str() else { continue };
+        if name == reqwest::header::CACHE_CONTROL {
+            if let Some(previous) = headers.get_mut(name.as_str()) {
+                previous.push_str(", ");
+                previous.push_str(value);
+                continue;
+            }
+        }
+        headers.insert(name.as_str().to_owned(), value.to_owned());
+    }
     // ERR-20: a declared length past the limit is refused before the body is read at all.
     if response
         .content_length()
         .is_some_and(|value| value > maximum_bytes as u64)
     {
-        return Err(TransportError {
-            message: "ODP response declares more than the transport will read".to_owned(),
+        return Err(ExchangeError::TooLarge {
+            headers,
+            status,
+            limit: maximum_bytes,
+            declared: true,
         });
     }
     let mut body = Vec::new();
     let mut response = response;
-    while let Some(chunk) = response.chunk().await.map_err(|error| TransportError {
-        message: error.to_string(),
-    })? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                return Err(ExchangeError::BodyRead {
+                    status,
+                    headers,
+                    source: TransportError {
+                        message: error.to_string(),
+                    },
+                });
+            }
+        };
         if body.len() + chunk.len() > maximum_bytes {
-            return Err(TransportError {
-                message: "ODP response exceeds what the transport will read".to_owned(),
+            return Err(ExchangeError::TooLarge {
+                headers,
+                status,
+                limit: maximum_bytes,
+                declared: false,
             });
         }
         body.extend_from_slice(&chunk);
@@ -208,16 +312,6 @@ fn response_limit(status: u16, maximum_bytes: usize) -> usize {
         maximum_bytes.min(16_384)
     } else {
         maximum_bytes
-    }
-}
-
-fn check_size(size: usize, maximum_bytes: usize) -> Result<(), TransportError> {
-    if size > maximum_bytes {
-        Err(TransportError {
-            message: "Response exceeds its byte limit".to_owned(),
-        })
-    } else {
-        Ok(())
     }
 }
 

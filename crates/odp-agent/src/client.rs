@@ -6,12 +6,12 @@ use std::{
 
 use odp_core::{
     Collection, CollectionSearchRequest, Offering, OfferingPage, OfferingSearchRequest, Operation,
-    Page, ParseError, Representation, ServiceDocument, build_operation_url, derive_service_origin,
-    normalize_agent_response, parse_agent_collection, parse_agent_offering,
+    Page, ParseError, RefinementGroup, Representation, ServiceDocument, build_operation_url,
+    derive_service_origin, normalize_agent_response, parse_agent_collection, parse_agent_offering,
     parse_agent_offering_search_response, parse_agent_service_document, parse_page,
     parse_problem_response, resolve_continuation,
 };
-use odp_directory::{HttpRequest, ReqwestTransport, Transport, TransportError};
+use odp_directory::{ExchangeError, HttpRequest, ReqwestTransport, Transport, TransportError};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
@@ -30,6 +30,12 @@ const MAX_PROBLEM_BYTES: usize = 16_384;
 const MAX_REDIRECTS: usize = 5;
 const MAX_TRAVERSAL_ITEMS: usize = 10_000;
 const MAX_TRAVERSAL_PAGES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OfferingSearchResult {
+    pub items: Vec<Offering>,
+    pub refinements: Vec<RefinementGroup>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TraversalOptions {
@@ -64,6 +70,8 @@ pub enum Freshness {
 
 #[derive(Debug, Error)]
 pub enum AgentError {
+    #[error("ODP response exceeds its byte limit of {limit} bytes")]
+    ResponseTooLarge { limit: usize },
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
@@ -80,6 +88,25 @@ pub enum AgentError {
     UnsupportedOperation(Operation),
     #[error("ODP request failed with HTTP {status}: {message}")]
     Request { message: String, status: u16 },
+}
+
+impl From<ExchangeError> for AgentError {
+    fn from(error: ExchangeError) -> Self {
+        match error {
+            ExchangeError::BodyRead { status, .. } | ExchangeError::TooLarge { status, .. }
+                if status >= 400 =>
+            {
+                Self::Request {
+                    status,
+                    message: format!("ODP request returned HTTP {status}"),
+                }
+            }
+            ExchangeError::TooLarge { limit, .. } => Self::ResponseTooLarge { limit },
+            ExchangeError::Transport(error) | ExchangeError::BodyRead { source: error, .. } => {
+                Self::Transport(error)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -359,9 +386,24 @@ impl ServiceClient {
         representation: Representation,
         options: TraversalOptions,
     ) -> Result<Vec<Offering>, AgentError> {
+        Ok(self
+            .search_all_offerings_with_refinements(request, representation, options)
+            .await?
+            .items)
+    }
+
+    pub async fn search_all_offerings_with_refinements(
+        &self,
+        request: &OfferingSearchRequest,
+        representation: Representation,
+        options: TraversalOptions,
+    ) -> Result<OfferingSearchResult, AgentError> {
         let mut page = self.search_offerings(request, representation).await?;
-        self.collect_offerings(&mut page, options, self.cache_fallbacks.search)
-            .await
+        let refinements = std::mem::take(&mut page.refinements);
+        let items = self
+            .collect_offerings(&mut page, options, self.cache_fallbacks.search)
+            .await?;
+        Ok(OfferingSearchResult { items, refinements })
     }
 
     async fn collect_collections(
@@ -585,37 +627,19 @@ impl ServiceClient {
                 });
             }
         }
-        let mut conditional = BTreeMap::new();
-        let mut request_target = target;
-        if let Some(record) = cached.as_ref().filter(|_| method == "GET") {
-            if let Ok(cached_target) = Url::parse(&record.final_url) {
-                if derive_service_origin(cached_target.as_str())
-                    .ok()
-                    .as_deref()
-                    == Some(&request_origin)
-                {
-                    request_target = cached_target;
-                }
-            }
-            if let Some(etag) = &record.etag {
-                conditional.insert("if-none-match".to_owned(), etag.clone());
-            }
-            if let Some(last_modified) = &record.last_modified {
-                conditional.insert("if-modified-since".to_owned(), last_modified.clone());
-            }
-        }
+        let mut chain = RedirectChain::new(cache_request, cached, now);
         let raw = self
             .request_raw(
                 method,
-                request_target,
+                target,
                 body,
-                conditional,
+                &mut chain,
                 &request_origin,
                 maximum_bytes,
             )
             .await?;
         if raw.status == 304 {
-            let Some(record) = cached else {
+            let Some(record) = chain.revalidated_record() else {
                 return Err(AgentError::InvalidResponse(
                     "ODP response returned 304 without a cached representation".to_owned(),
                 ));
@@ -625,9 +649,9 @@ impl ServiceClient {
                     &cache_request,
                     record,
                     &raw.headers,
-                    raw.final_url,
                     fallback,
                     now,
+                    chain.expiry,
                 )
                 .await?;
             return Ok(Response {
@@ -638,7 +662,7 @@ impl ServiceClient {
         }
         let response = consume(raw, maximum_bytes)?;
         validate(&response.body)?;
-        if !cacheable(method, &response.headers, fallback, cache_request.scope) {
+        if !chain.storable || !cacheable(method, &response.headers, fallback, cache_request.scope) {
             self.cache
                 .delete(&cache_request)
                 .await
@@ -649,15 +673,15 @@ impl ServiceClient {
                     &cache_request,
                     CacheRecord {
                         body: response.body.clone(),
-                        etag: response.headers.get("etag").cloned(),
-                        expires_at: expiration(
+                        etag: chain.validator(&response.headers, "etag"),
+                        expires_at: chain.bounded(expiration(
                             &response.headers,
                             fallback,
                             now,
                             cache_request.scope,
-                        ),
+                        )),
                         final_url: response.final_url.clone(),
-                        last_modified: response.headers.get("last-modified").cloned(),
+                        last_modified: chain.validator(&response.headers, "last-modified"),
                         status: response.status,
                         stored_at: now,
                     },
@@ -677,7 +701,7 @@ impl ServiceClient {
         mut method: &str,
         mut target: Url,
         mut body: Vec<u8>,
-        conditional: BTreeMap<String, String>,
+        chain: &mut RedirectChain,
         redirect_origin: &str,
         maximum_bytes: usize,
     ) -> Result<RawResponse, AgentError> {
@@ -690,10 +714,10 @@ impl ServiceClient {
             if !body.is_empty() {
                 headers.insert("content-type".to_owned(), MEDIA_TYPE.to_owned());
             }
-            headers.extend(conditional.clone());
+            chain.prepare(method, &target, &mut headers);
             let response = self
                 .transport
-                .send_limited(
+                .send_limited_classified(
                     HttpRequest {
                         body: body.clone(),
                         headers,
@@ -726,6 +750,7 @@ impl ServiceClient {
                     method = "GET";
                     body.clear();
                 }
+                chain.follow(self.cache.as_ref(), &response.headers).await?;
                 target = next;
                 redirect += 1;
                 continue;
@@ -748,7 +773,7 @@ impl ServiceClient {
         variant: &str,
     ) -> CacheRequest {
         let mut digest = Sha256::new();
-        digest.update(b"odp-cache-key\0");
+        digest.update(b"odp-cache-key-v2\0");
         match self.cache_scope {
             CacheScope::Anonymous => digest.update([0]),
             CacheScope::Isolated(partition) => {
@@ -862,29 +887,13 @@ impl ServiceClient {
             }
         }
         let mut redirects = 0_usize;
-        if let Some(record) = &cached {
-            if let Ok(final_url) = Url::parse(&record.final_url) {
-                if final_url.origin() == current.origin()
-                    && final_url.username().is_empty()
-                    && final_url.password().is_none()
-                {
-                    current = final_url;
-                }
-            }
-        }
+        let mut chain = RedirectChain::new(cache_request, cached, now);
         loop {
             let mut headers = BTreeMap::from([("accept".to_owned(), accept.to_owned())]);
-            if let Some(record) = &cached {
-                if let Some(etag) = &record.etag {
-                    headers.insert("if-none-match".to_owned(), etag.clone());
-                }
-                if let Some(last_modified) = &record.last_modified {
-                    headers.insert("if-modified-since".to_owned(), last_modified.clone());
-                }
-            }
+            chain.prepare("GET", &current, &mut headers);
             let response = self
                 .supporting_transport
-                .send_limited(
+                .send_limited_classified(
                     HttpRequest {
                         body: Vec::new(),
                         headers,
@@ -917,12 +926,13 @@ impl ServiceClient {
                             .to_owned(),
                     ));
                 }
+                chain.follow(self.cache.as_ref(), &response.headers).await?;
                 current = next;
                 redirects += 1;
                 continue;
             }
             if response.status == 304 {
-                let Some(record) = cached else {
+                let Some(record) = chain.revalidated_record() else {
                     return Err(AgentError::InvalidResponse(
                         "ODP supporting document returned 304 without a cached representation"
                             .to_owned(),
@@ -933,9 +943,9 @@ impl ServiceClient {
                         &cache_request,
                         record,
                         &response.headers,
-                        current.to_string(),
                         fallback,
                         now,
+                        chain.expiry,
                     )
                     .await?;
                 return supporting_document(&record.body, &record.final_url, resource_class);
@@ -953,9 +963,9 @@ impl ServiceClient {
             if declared.is_some_and(|value| value > maximum_bytes)
                 || response.body.len() > maximum_bytes
             {
-                return Err(AgentError::InvalidResponse(
-                    "ODP supporting document exceeds its byte limit".to_owned(),
-                ));
+                return Err(AgentError::ResponseTooLarge {
+                    limit: maximum_bytes,
+                });
             }
             let content_type = response
                 .headers
@@ -971,26 +981,24 @@ impl ServiceClient {
                 ));
             }
             let document = supporting_document(&response.body, current.as_str(), resource_class)?;
-            if !cacheable("GET", &response.headers, fallback, cache_request.scope) {
+            if !chain.storable
+                || !cacheable("GET", &response.headers, fallback, cache_request.scope)
+            {
                 self.cache
                     .delete(&cache_request)
                     .await
                     .map_err(AgentError::Cache)?;
             } else {
+                let expiry = expiration(&response.headers, fallback, now, cache_request.scope);
                 self.cache
                     .set(
                         &cache_request,
                         CacheRecord {
                             body: response.body,
-                            etag: response.headers.get("etag").cloned(),
-                            expires_at: expiration(
-                                &response.headers,
-                                fallback,
-                                now,
-                                cache_request.scope,
-                            ),
+                            etag: chain.validator(&response.headers, "etag"),
+                            expires_at: chain.bounded(expiry),
                             final_url: current.to_string(),
-                            last_modified: response.headers.get("last-modified").cloned(),
+                            last_modified: chain.validator(&response.headers, "last-modified"),
                             status: response.status,
                             stored_at: now,
                         },
@@ -1006,9 +1014,9 @@ impl ServiceClient {
         request: &CacheRequest,
         mut record: CacheRecord,
         headers: &BTreeMap<String, String>,
-        final_url: String,
         fallback: Duration,
         now: SystemTime,
+        redirect_expiry: Option<SystemTime>,
     ) -> Result<CacheRecord, AgentError> {
         if headers
             .get("etag")
@@ -1030,13 +1038,94 @@ impl ServiceClient {
             return Ok(record);
         }
         record.expires_at = revalidated_expiration(headers, &record, fallback, now, request.scope);
+        if let Some(expiry) = redirect_expiry {
+            record.expires_at = record.expires_at.min(expiry);
+        }
         record.stored_at = now;
-        record.final_url = final_url;
         self.cache
             .set(request, record.clone())
             .await
             .map_err(AgentError::Cache)?;
         Ok(record)
+    }
+}
+
+struct RedirectChain {
+    request: CacheRequest,
+    cached: Option<CacheRecord>,
+    now: SystemTime,
+    expiry: Option<SystemTime>,
+    storable: bool,
+    get: bool,
+    conditional: bool,
+}
+
+impl RedirectChain {
+    fn new(request: CacheRequest, cached: Option<CacheRecord>, now: SystemTime) -> Self {
+        Self {
+            request,
+            cached,
+            now,
+            expiry: None,
+            storable: true,
+            get: false,
+            conditional: false,
+        }
+    }
+
+    fn prepare(&mut self, method: &str, target: &Url, headers: &mut BTreeMap<String, String>) {
+        self.get = method == "GET";
+        self.conditional = false;
+        if let Some(record) = self
+            .cached
+            .as_ref()
+            .filter(|r| self.get && r.final_url == target.as_str())
+        {
+            if let Some(etag) = &record.etag {
+                headers.insert("if-none-match".to_owned(), etag.clone());
+                self.conditional = true;
+            }
+            if let Some(date) = &record.last_modified {
+                headers.insert("if-modified-since".to_owned(), date.clone());
+                self.conditional = true;
+            }
+        }
+    }
+
+    // A redirected search can reach the same URL by either GET or POST.
+    fn validator(&self, headers: &BTreeMap<String, String>, name: &str) -> Option<String> {
+        if self.get {
+            headers.get(name).cloned()
+        } else {
+            None
+        }
+    }
+
+    fn revalidated_record(&mut self) -> Option<CacheRecord> {
+        self.cached.take().filter(|_| self.conditional)
+    }
+
+    fn bounded(&self, expiry: SystemTime) -> SystemTime {
+        self.expiry.map_or(expiry, |hop| hop.min(expiry))
+    }
+
+    async fn follow(
+        &mut self,
+        cache: &dyn Cache,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<(), AgentError> {
+        let scope = self.request.scope;
+        if storage_forbidden(headers, scope) || !supported_vary(headers) {
+            self.storable = false;
+            if self.cached.take().is_some() {
+                cache
+                    .delete(&self.request)
+                    .await
+                    .map_err(AgentError::Cache)?;
+            }
+        }
+        self.expiry = Some(self.bounded(expiration(headers, Duration::ZERO, self.now, scope)));
+        Ok(())
     }
 }
 
@@ -1177,18 +1266,15 @@ struct RawResponse {
 }
 
 fn consume(response: RawResponse, maximum_bytes: usize) -> Result<RawResponse, AgentError> {
-    let failed = !(200..300).contains(&response.status);
-    // ERR-21 gives a Problem Details response its own, much smaller limit.
-    let limit = if failed {
-        MAX_PROBLEM_BYTES
-    } else {
-        maximum_bytes
-    };
-    require_within_limit(&response, limit)?;
-    if failed {
+    if !(200..300).contains(&response.status) {
         return Err(AgentError::Request {
             message: failure_message(&response),
             status: response.status,
+        });
+    }
+    if exceeds_limit(&response, maximum_bytes) {
+        return Err(AgentError::ResponseTooLarge {
+            limit: maximum_bytes,
         });
     }
     if !media_type_essence(&response.headers).eq_ignore_ascii_case(MEDIA_TYPE) {
@@ -1199,19 +1285,13 @@ fn consume(response: RawResponse, maximum_bytes: usize) -> Result<RawResponse, A
     Ok(response)
 }
 
-/// ERR-20: a body past its limit is refused, and a declared length past it is refused before the
-/// body is read at all.
-fn require_within_limit(response: &RawResponse, limit: usize) -> Result<(), AgentError> {
-    let declared = response
-        .headers
-        .get("content-length")
-        .and_then(|value| value.trim().parse::<usize>().ok());
-    if declared.is_some_and(|value| value > limit) || response.body.len() > limit {
-        return Err(AgentError::InvalidResponse(
-            "ODP response exceeds its byte limit".to_owned(),
-        ));
-    }
-    Ok(())
+fn exceeds_limit(response: &RawResponse, limit: usize) -> bool {
+    response.body.len() > limit
+        || response
+            .headers
+            .get("content-length")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .is_some_and(|value| value > limit)
 }
 
 /// Describes a failed request without repeating whatever the response happened to contain.
@@ -1221,7 +1301,9 @@ fn require_within_limit(response: &RawResponse, limit: usize) -> Result<(), Agen
 /// about the request that this Agent should carry into its own errors.
 fn failure_message(response: &RawResponse) -> String {
     const ABSENT: &str = "the Service supplied no Problem Details";
-    if !media_type_essence(&response.headers).eq_ignore_ascii_case(PROBLEM_MEDIA_TYPE) {
+    if exceeds_limit(response, MAX_PROBLEM_BYTES)
+        || !media_type_essence(&response.headers).eq_ignore_ascii_case(PROBLEM_MEDIA_TYPE)
+    {
         return ABSENT.to_owned();
     }
     let Ok(problem) = normalize_agent_response(&response.body, "problem")

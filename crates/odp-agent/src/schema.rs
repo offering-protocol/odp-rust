@@ -60,9 +60,9 @@ pub(crate) async fn resolve_schema(
         require_schema(&document)?;
         graph_bytes = graph_bytes.saturating_add(resource.bytes);
         if graph_bytes > MAXIMUM_GRAPH_BYTES {
-            return Err(AgentError::InvalidResponse(
-                "ODP Attribute Schema graph exceeds its byte limit".to_owned(),
-            ));
+            return Err(AgentError::ResponseTooLarge {
+                limit: MAXIMUM_GRAPH_BYTES,
+            });
         }
         let final_url = Url::parse(&resource.final_url)
             .map_err(|error| AgentError::InvalidResponse(error.to_string()))?;

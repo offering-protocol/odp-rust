@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use odp_directory::{HttpRequest, ReqwestTransport, Transport};
+use odp_directory::{ExchangeError, HttpRequest, ReqwestTransport, Transport};
 use tiny_http::{Header, Response, Server};
 
 /// What one request to the test server should be answered with.
@@ -42,11 +42,15 @@ fn serve(reply: Reply) -> (String, Arc<AtomicUsize>, Arc<ServerHandle>) {
                     drop(request);
                 }
                 Reply::Sized(bytes) => {
-                    let body = "x".repeat(bytes);
-                    let _ = request.respond(Response::from_string(body).with_header(json_header()));
+                    let body = format!("{{}}{}", " ".repeat(bytes - 2));
+                    let _ = request.respond(
+                        Response::from_string(body)
+                            .with_chunked_threshold(usize::MAX)
+                            .with_header(json_header()),
+                    );
                 }
                 Reply::Chunked(bytes) => {
-                    let body = "x".repeat(bytes);
+                    let body = format!("{{}}{}", " ".repeat(bytes - 2));
                     // No length: tiny_http chunks it, so the cap has to hold while reading.
                     let _ = request.respond(Response::new(
                         200.into(),
@@ -285,4 +289,48 @@ async fn reports_a_body_that_stops_early() {
         .await
         .unwrap_err();
     assert!(!error.message.is_empty(), "{}", error.message);
+}
+
+#[tokio::test]
+async fn bounds_explicit_and_default_document_downloads() {
+    const MIB: usize = 1024 * 1024;
+    let transport = ReqwestTransport::new().unwrap();
+    for (index, reply) in [Reply::Sized, Reply::Chunked].into_iter().enumerate() {
+        let expects_length = index == 0;
+        let (base, _, _server) = serve(reply(2 * MIB + 1));
+        assert!(transport.send(request(&base, "GET")).await.is_err());
+        for (bytes, limit) in [
+            (2 * MIB + 1, 4 * MIB),
+            (4 * MIB, 4 * MIB),
+            (4 * MIB + 1, 4 * MIB),
+            (9_389_147, 4 * MIB),
+            (4 * MIB + 1, usize::MAX),
+            (1024, 1024),
+            (1025, 1024),
+        ] {
+            let (base, seen, _server) = serve(reply(bytes));
+            let result = transport
+                .send_limited_classified(request(&base, "GET"), limit)
+                .await;
+            let bound = limit.min(4 * MIB);
+            if bytes <= bound {
+                let response = result.unwrap();
+                assert_eq!(response.body.len(), bytes);
+                assert_eq!(
+                    response.headers.contains_key("content-length"),
+                    expects_length
+                );
+                assert!(
+                    serde_json::from_slice::<serde_json::Value>(&response.body)
+                        .unwrap()
+                        .is_object()
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ExchangeError::TooLarge { status: 200, limit, declared, .. }) if limit == bound && declared == expects_length)
+                );
+            }
+            assert_eq!(seen.load(Ordering::SeqCst), 1);
+        }
+    }
 }

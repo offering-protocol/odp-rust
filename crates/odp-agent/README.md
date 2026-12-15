@@ -46,6 +46,11 @@ is validated. `ServiceClient` uses an in-memory cache by default; callers can in
 set an authentication-aware cache partition, or override the Service Document, Collection, and
 Offering fallback lifetimes.
 
+Cache reuse requires every redirect and the final response to permit storage and remain fresh.
+Stale requests restart at the original URL. Only a GET to the stored destination can carry
+its validators. A stale POST starts without validators. Persistent caches using an earlier key
+format will see a cold start.
+
 Custom cache adapters implement async `get`, `set`, and `delete` methods. Each receives a
 `CacheRequest` with an opaque lookup key, resource class, and access scope. Use the SDK-generated
 key to look up records; the SDK still decides freshness and issues conditional requests.
@@ -128,6 +133,13 @@ successful Service. When the Offering request has no query, filters, refinements
 selection, or Collection identifier, the Agent lists Offerings instead of requiring Service-side
 search support.
 
+Use `ServiceClient::search_all_offerings_with_refinements` for a bounded search within one Service
+or `Agent::search_offerings_by_service` for one result per Service in Directory order. Each successful
+result contains the collected items and the initial page's refinement groups. Counts describe the
+complete search even when the item limit stops traversal early. A Service that omits groups returns
+an empty vector. A failed Service has its own error. Use `search_all_offerings` or
+`search_offerings_across_services` when only items or discovery events are needed.
+
 ## Actions and protocol composition
 
 `get_offering_details` returns normalized, usable Action targets and structured issues separately
@@ -135,6 +147,13 @@ from the Offering. `resolve_action` can resolve a request schema or a unique Ope
 but it never invokes the target. The application uses each Action's authentication requirement and
 the Service Document's enrollment, payment, and trust advertisements to compose the necessary
 protocol clients before making the resolved HTTP request.
+
+Inspection, catalog reads, discovery and `resolve_action` report oversized successful responses
+as `AgentError::ResponseTooLarge { limit }`. The OpenAPI document limit is 1 MiB. An oversized or interrupted
+HTTP error body retains its status in `AgentError::Request`. Use `search_offerings_by_service`
+for typed per-Service failures. Individual issues in `DiscoveryEvent` are strings.
+Custom transports that return opaque errors must implement the classified transport methods
+to supply size information.
 
 Inspection filters unrecognized enrollment, payment, and trust descriptors for compatible Agent
 processing. Recognized descriptors remain subject to current-version validation.

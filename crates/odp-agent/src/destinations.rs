@@ -12,7 +12,10 @@ use std::{
 
 use async_trait::async_trait;
 use odp_core::is_public;
-use odp_directory::{HttpRequest, HttpResponse, Transport, TransportError};
+use odp_directory::{
+    ExchangeError, HttpRequest, HttpResponse, MAXIMUM_DIRECTORY_RESPONSE_BYTES, Transport,
+    TransportError,
+};
 use url::Url;
 
 /// A transport that resolves each destination and refuses one the public internet does not route.
@@ -55,6 +58,22 @@ impl Transport for SecureTransport {
     ) -> Result<HttpResponse, TransportError> {
         let addresses = public_destinations(&request.url, self.allow_local_network).await?;
         self.inner.send_to(request, &addresses, maximum_bytes).await
+    }
+
+    async fn send_directory(&self, request: HttpRequest) -> Result<HttpResponse, ExchangeError> {
+        self.send_limited_classified(request, MAXIMUM_DIRECTORY_RESPONSE_BYTES)
+            .await
+    }
+
+    async fn send_limited_classified(
+        &self,
+        request: HttpRequest,
+        maximum_bytes: usize,
+    ) -> Result<HttpResponse, ExchangeError> {
+        let addresses = public_destinations(&request.url, self.allow_local_network).await?;
+        self.inner
+            .send_to_classified(request, &addresses, maximum_bytes)
+            .await
     }
 }
 

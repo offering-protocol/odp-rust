@@ -10,13 +10,14 @@ use thiserror::Error;
 use url::{Host, Url};
 
 use crate::{
-    DirectoryService, Environment, HttpRequest, HttpResponse, IterationOptions,
+    DirectoryService, Environment, ExchangeError, HttpRequest, HttpResponse, IterationOptions,
     ResourceSearchRequest, SearchPage, SearchRequest, SearchResponse, ServiceIssue,
     SuggestionRequest, Transport, TransportError, default_transport,
 };
 
 const MAXIMUM_REDIRECTS: usize = 5;
-const MAXIMUM_RESPONSE_BYTES: usize = 524_288;
+/// Byte limit for a successful Directory response, shared by the client and its transports.
+pub const MAXIMUM_DIRECTORY_RESPONSE_BYTES: usize = 524_288;
 /// ERR-21: a failure is described far more tightly than a result is returned.
 const MAXIMUM_ERROR_BYTES: usize = 16_384;
 /// How much of a failure body is worth repeating to a caller.
@@ -30,6 +31,8 @@ const MAXIMUM_PAGES: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum DirectoryError {
+    #[error("Directory response exceeds its byte limit of {limit} bytes")]
+    ResponseTooLarge { limit: usize },
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error("invalid Directory request: {0}")]
@@ -42,6 +45,27 @@ pub enum DirectoryError {
         message: String,
         status: u16,
     },
+}
+
+impl From<ExchangeError> for DirectoryError {
+    fn from(error: ExchangeError) -> Self {
+        match error {
+            ExchangeError::BodyRead {
+                status, headers, ..
+            }
+            | ExchangeError::TooLarge {
+                status, headers, ..
+            } if status >= 400 => Self::Request {
+                status,
+                headers,
+                message: String::new(),
+            },
+            ExchangeError::TooLarge { limit, .. } => Self::ResponseTooLarge { limit },
+            ExchangeError::Transport(error) | ExchangeError::BodyRead { source: error, .. } => {
+                Self::Transport(error)
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -304,7 +328,7 @@ impl DirectoryClient {
             }
             let response = self
                 .transport
-                .send(HttpRequest {
+                .send_directory(HttpRequest {
                     body: body.clone(),
                     headers,
                     method: method.to_owned(),
@@ -706,7 +730,7 @@ fn consume_response(response: HttpResponse) -> Result<HttpResponse, DirectoryErr
     let limit = if failed {
         MAXIMUM_ERROR_BYTES
     } else {
-        MAXIMUM_RESPONSE_BYTES
+        MAXIMUM_DIRECTORY_RESPONSE_BYTES
     };
     if failed {
         return Err(DirectoryError::Request {
@@ -716,9 +740,7 @@ fn consume_response(response: HttpResponse) -> Result<HttpResponse, DirectoryErr
         });
     }
     if declared.is_some_and(|value| value > limit) || response.body.len() > limit {
-        return Err(DirectoryError::InvalidResponse(
-            "Directory response exceeds 524288 bytes".to_owned(),
-        ));
+        return Err(DirectoryError::ResponseTooLarge { limit });
     }
     if !media_type(&response.headers).eq_ignore_ascii_case("application/json") {
         return Err(DirectoryError::InvalidResponse(

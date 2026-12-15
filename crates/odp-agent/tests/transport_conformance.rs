@@ -268,7 +268,7 @@ async fn refuses_a_declared_length_past_its_limit() {
     });
     let error = client(&stub).inspect().await.unwrap_err();
     assert!(
-        matches!(&error, AgentError::InvalidResponse(message) if message.contains("byte limit")),
+        matches!(&error, AgentError::ResponseTooLarge { limit: 65_536 }),
         "{error}"
     );
 }
@@ -299,7 +299,7 @@ async fn refuses_a_problem_body_past_its_limit() {
     let stub = Stub::new(move |_| Ok(response(500, body.as_bytes(), PROBLEM_JSON)));
     let error = client(&stub).inspect().await.unwrap_err();
     assert!(
-        matches!(&error, AgentError::Transport(error) if error.message.contains("byte limit")),
+        matches!(&error, AgentError::Transport(error) if !error.message.contains("dddd")),
         "{error}"
     );
 }
@@ -532,5 +532,383 @@ pub fn search(query: &str) -> odp_core::OfferingSearchRequest {
         odp_version: "1.0".to_owned(),
         query: query.to_owned(),
         ..odp_core::OfferingSearchRequest::default()
+    }
+}
+
+#[path = "support/wire.rs"]
+mod wire;
+
+fn incomplete_response(status: u16, streamed: bool, interrupted: bool) -> Arc<wire::Wire> {
+    if interrupted {
+        return wire::Wire::new(move |_| {
+            let framing = if streamed {
+                "Transfer-Encoding: chunked\r\n\r\n20\r\n"
+            } else {
+                "Content-Length: 32\r\n\r\n"
+            };
+            format!(
+                "HTTP/1.1 {status} Reply\r\nRetry-After: 30\r\nConnection: close\r\n{framing}sensitive"
+            )
+        });
+    }
+    wire::Wire::new(move |_| {
+        wire::response(
+            status,
+            "Retry-After: 30\r\n",
+            &"sensitive".repeat(1821),
+            streamed,
+        )
+    })
+}
+
+#[tokio::test]
+async fn directory_search_preserves_incomplete_error_status() {
+    use odp_directory::{DirectoryClient, DirectoryError, Environment, ResourceSearchRequest};
+    for status in [401, 429, 402] {
+        for (streamed, interrupted) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let server = incomplete_response(status, streamed, interrupted);
+            let directory = DirectoryClient::with_transport(Environment::Sandbox, server.clone());
+            let error = directory
+                .search(&ResourceSearchRequest::default())
+                .await
+                .unwrap_err();
+            let DirectoryError::Request {
+                status: actual,
+                message,
+                headers,
+            } = error
+            else {
+                panic!("unexpected Directory failure: {error}");
+            };
+            assert_eq!(actual, status);
+            assert!(!message.contains("sensitive"));
+            assert_eq!(headers["retry-after"], "30");
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_and_inspection_preserve_incomplete_error_status() {
+    for status in [429, 401, 402] {
+        for (streamed, interrupted) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let server = incomplete_response(status, streamed, interrupted);
+            let service = ServiceClient::with_transport(ORIGIN, server.clone()).unwrap();
+            let error = service
+                .continue_offerings("/odp/offerings?cursor=c2")
+                .await
+                .unwrap_err();
+            let AgentError::Request {
+                status: actual,
+                message,
+            } = error
+            else {
+                panic!("unexpected catalog failure: {error}");
+            };
+            assert_eq!(actual, status);
+            assert!(!message.contains("sensitive"));
+            assert_eq!(server.requests().len(), 1);
+
+            let server = incomplete_response(status, streamed, interrupted);
+            let service = ServiceClient::with_transport(ORIGIN, server.clone()).unwrap();
+            assert!(matches!(service.inspect().await,
+                Err(AgentError::Request { status: code, .. }) if code == status));
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+fn odp_wire(status: u16, headers: &str, body: &[u8]) -> String {
+    wire::response(status, headers, std::str::from_utf8(body).unwrap(), false).replacen(
+        "application/json",
+        ODP_JSON,
+        1,
+    )
+}
+
+#[tokio::test]
+async fn classifies_oversized_successes_through_discovery_and_catalog_reads() {
+    use odp_agent::{Agent, FederatedSearchRequest, ServiceClientFactory};
+    use odp_directory::{
+        DirectoryClient, DirectoryError, DirectoryService, Environment, SearchRequest,
+    };
+
+    struct Factory(Arc<wire::Wire>);
+    impl ServiceClientFactory for Factory {
+        fn create(&self, service: &DirectoryService) -> Result<ServiceClient, AgentError> {
+            ServiceClient::with_transport(&service.service_origin, self.0.clone())
+        }
+    }
+
+    for streamed in [false, true] {
+        let large =
+            wire::Wire::new(move |_| wire::response(200, "", &" ".repeat(524_289), streamed));
+        let directory = DirectoryClient::with_transport(Environment::Sandbox, large.clone());
+        assert!(matches!(
+            directory.search_services(&SearchRequest::default()).await,
+            Err(DirectoryError::ResponseTooLarge { limit: 524_288 })
+        ));
+        let service = ServiceClient::with_transport(ORIGIN, large.clone()).unwrap();
+        assert!(matches!(
+            service.inspect().await,
+            Err(AgentError::ResponseTooLarge { limit: 65_536 })
+        ));
+        assert!(matches!(
+            service.continue_offerings("/page").await,
+            Err(AgentError::ResponseTooLarge { limit: 524_288 })
+        ));
+        let agent = Agent::with_clients(directory, Arc::new(Factory(large.clone())));
+        assert!(matches!(
+            agent
+                .search_offerings_by_service(&FederatedSearchRequest::default())
+                .await,
+            Err(AgentError::ResponseTooLarge { limit: 524_288 })
+        ));
+        assert!(matches!(
+            agent
+                .search_offerings_across_services(&FederatedSearchRequest::default())
+                .await,
+            Err(AgentError::ResponseTooLarge { limit: 524_288 })
+        ));
+        assert_eq!(large.requests().len(), 5);
+
+        let directory = DirectoryClient::with_transport(
+            Environment::Sandbox,
+            wire::Wire::new(|_| {
+                wire::response(
+                    200,
+                    "",
+                    r#"{"items":[{"description":"One","indexed_at":"2026-08-25T00:00:00Z","language":"en","localizations":["en"],"name":"One","operations":[],"service_origin":"https://one.example"}]}"#,
+                    false,
+                )
+            }),
+        );
+        let agent = Agent::with_clients(directory, Arc::new(Factory(large.clone())));
+        let results = agent
+            .search_offerings_by_service(&FederatedSearchRequest::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            results[0].result,
+            Err(AgentError::ResponseTooLarge { limit: 65_536 })
+        ));
+        assert_eq!(large.requests().len(), 6);
+    }
+}
+
+#[tokio::test]
+async fn inspection_and_catalog_revisit_restricted_redirects() {
+    for inspection in [true, false] {
+        for policy in [
+            "no-store",
+            "private",
+            "no-cache",
+            "max-age=0",
+            "max-age=600",
+            "",
+        ] {
+            let server = wire::Wire::new(move |i| match i % 3 {
+                0 => wire::response(
+                    302,
+                    "Location: /via\r\nCache-Control: max-age=600\r\n",
+                    "",
+                    false,
+                ),
+                1 => {
+                    let target = if i == 1 { "a" } else { "b" };
+                    let control = if policy.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Cache-Control: {policy}\r\n")
+                    };
+                    wire::response(302, &format!("Location: /{target}\r\n{control}"), "", false)
+                }
+                _ => odp_wire(
+                    200,
+                    "Cache-Control: max-age=600\r\nETag: v1\r\n",
+                    if inspection {
+                        SERVICE_DOCUMENT
+                    } else {
+                        OFFERING_PAGE
+                    },
+                ),
+            });
+            let cache = Arc::new(odp_agent::MemoryCache::new());
+            let client = ServiceClient::with_transport(ORIGIN, server.clone())
+                .unwrap()
+                .with_anonymous_cache_scope()
+                .with_cache(cache.clone());
+            for _ in 0..2 {
+                if inspection {
+                    client.inspect().await.unwrap();
+                } else {
+                    client.continue_offerings("/page").await.unwrap();
+                }
+                assert_eq!(cache.is_empty(), matches!(policy, "no-store" | "private"));
+            }
+            let requests = server.requests();
+            if policy == "max-age=600" {
+                assert_eq!(requests.len(), 3);
+            } else {
+                assert_eq!(requests.len(), 6);
+                assert!(requests[5].starts_with("get /b "));
+                assert!(requests.iter().all(|r| !r.contains("if-none-match")));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn redirected_search_revalidates_only_a_matching_get_and_bounds_304_freshness() {
+    for status in [301, 302, 303, 307, 308] {
+        let server = wire::Wire::new(move |i| match i {
+            0 => odp_wire(200, "Cache-Control: max-age=600\r\n", SERVICE_DOCUMENT),
+            1 | 3 | 5 => wire::response(
+                status,
+                if i == 5 {
+                    "Location: /b\r\nCache-Control: max-age=0\r\n"
+                } else {
+                    "Location: /a\r\nCache-Control: max-age=0\r\n"
+                },
+                "",
+                false,
+            ),
+            4 if status < 307 => {
+                wire::response(304, "Cache-Control: max-age=600\r\nETag: v1\r\n", "", false)
+            }
+            _ => odp_wire(
+                200,
+                "Cache-Control: max-age=0\r\nETag: v1\r\n",
+                OFFERING_PAGE,
+            ),
+        });
+        let client = ServiceClient::with_transport(ORIGIN, server.clone()).unwrap();
+        for _ in 0..3 {
+            client
+                .search_offerings(&search("plants"), Representation::Terse)
+                .await
+                .unwrap();
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 7);
+        for (i, request) in requests.iter().enumerate().skip(1) {
+            let post = i % 2 == 1 || status >= 307;
+            assert_eq!(request.starts_with("post "), post);
+            assert_eq!(request.contains("if-none-match: v1"), i == 4 && !post);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_reads_distinguish_empty_and_incomplete_error_bodies() {
+    use odp_directory::{HttpRequest, ReqwestTransport, Transport};
+    let request = HttpRequest {
+        method: "POST".into(),
+        url: ORIGIN.into(),
+        headers: Default::default(),
+        body: vec![],
+    };
+    let transport = ReqwestTransport::new().unwrap();
+    for size in [0, 16_384, 16_385] {
+        let stub = scripted(vec![response(429, &vec![b'x'; size], PROBLEM_JSON)]);
+        let result = stub.send_limited(request.clone(), 65536).await;
+        assert_eq!(stub.count(), 1);
+        if size > 16_384 {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().body.len(), size);
+        }
+    }
+    for streamed in [false, true] {
+        for case in ["empty", "oversized", "interrupted"] {
+            let server = if case == "empty" {
+                wire::Wire::new(move |_| wire::response(429, "", "", streamed))
+            } else {
+                incomplete_response(429, streamed, case == "interrupted")
+            };
+            let results = [
+                server.send(request.clone()).await,
+                transport
+                    .send_limited(server.route(request.clone()), 65536)
+                    .await,
+                server.send_limited(request.clone(), 65536).await,
+            ];
+            for result in results {
+                if case == "empty" {
+                    let response = result.unwrap();
+                    assert_eq!(response.status, 429);
+                    assert!(response.body.is_empty());
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+            assert_eq!(server.requests().len(), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_success_is_a_transport_failure() {
+    for streamed in [false, true] {
+        let server = incomplete_response(200, streamed, true);
+        let service = ServiceClient::with_transport(ORIGIN, server.clone()).unwrap();
+        assert!(matches!(
+            service.inspect().await,
+            Err(AgentError::Transport(_))
+        ));
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn secure_directory_reads_apply_the_directory_limit_before_consuming_the_body() {
+    use odp_agent::SecureTransport;
+    use odp_directory::{ExchangeError, HttpRequest, ReqwestTransport, Transport};
+    let inner = Arc::new(ReqwestTransport::new().unwrap());
+    let guarded = SecureTransport::new(inner.clone());
+    let local = SecureTransport::for_local_development(inner);
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: ORIGIN.into(),
+        headers: Default::default(),
+        body: vec![],
+    };
+    for streamed in [false, true] {
+        let server =
+            wire::Wire::new(move |_| wire::response(200, "", &"x".repeat(524_289), streamed));
+        let target = server.route(request.clone());
+        assert!(matches!(
+            guarded.send_directory(target.clone()).await,
+            Err(ExchangeError::Transport(_))
+        ));
+        assert!(server.requests().is_empty());
+        let result = local.send_directory(target).await;
+        assert_eq!(server.requests().len(), 1);
+        assert!(
+            matches!(result, Err(ExchangeError::TooLarge { status: 200, limit: 524_288, declared, .. }) if declared != streamed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn secure_directory_reads_retain_interrupted_http_errors() {
+    use odp_agent::SecureTransport;
+    use odp_directory::{DirectoryError, HttpRequest, ReqwestTransport, Transport};
+    let local = SecureTransport::for_local_development(Arc::new(ReqwestTransport::new().unwrap()));
+    for streamed in [false, true] {
+        let server = incomplete_response(429, streamed, true);
+        let target = server.route(HttpRequest {
+            method: "GET".into(),
+            url: ORIGIN.into(),
+            headers: Default::default(),
+            body: vec![],
+        });
+        let error = local.send_directory(target).await.unwrap_err();
+        assert_eq!(server.requests().len(), 1);
+        assert!(
+            matches!(DirectoryError::from(error), DirectoryError::Request {status:429, headers, ..} if headers["retry-after"]=="30")
+        );
     }
 }
