@@ -6,7 +6,7 @@ use odp_directory::{
     DirectoryClient, DirectoryError, DirectoryService, Environment, IterationOptions, SearchRequest,
 };
 
-use crate::{AgentError, OfferingSearchResult, ServiceClient, TraversalOptions};
+use crate::{AgentError, OfferingSearchResult, RefinementDetails, ServiceClient, TraversalOptions};
 
 pub trait ServiceClientFactory: Send + Sync {
     fn create(&self, service: &DirectoryService) -> Result<ServiceClient, AgentError>;
@@ -42,6 +42,12 @@ pub struct ServiceSearchResult {
     pub offerings: OfferingSearchResult,
     /// A failed continuation leaves all previously validated pages in `offerings`.
     pub issue: Option<AgentError>,
+}
+
+#[derive(Debug)]
+pub struct ServiceSearchDetails {
+    pub result: ServiceSearchResult,
+    pub refinements: RefinementDetails,
 }
 
 impl From<DirectoryError> for AgentError {
@@ -114,6 +120,18 @@ impl Agent {
         &self,
         request: &FederatedSearchRequest,
     ) -> Result<Vec<ServiceSearchResult>, AgentError> {
+        Ok(self
+            .search_offerings_by_service_with_details(request)
+            .await?
+            .into_iter()
+            .map(|details| details.result)
+            .collect())
+    }
+
+    pub async fn search_offerings_by_service_with_details(
+        &self,
+        request: &FederatedSearchRequest,
+    ) -> Result<Vec<ServiceSearchDetails>, AgentError> {
         let maximum_services = bounded(request.max_services, 10, 100, "max_services")?;
         let maximum_offerings = bounded(
             request.max_offerings_per_service,
@@ -135,39 +153,47 @@ impl Agent {
             .await?;
         let offerings = request.offerings.clone();
         let factory = &self.factory;
-        let results = stream::iter(services.into_iter().map(|service| {
+        let mut results = stream::iter(services.into_iter().enumerate().map(|(index, service)| {
             let offerings = offerings.clone();
             async move {
                 let mut collected = OfferingSearchResult::default();
+                let mut refinements = RefinementDetails::default();
                 let issue = match factory.create(&service) {
                     Ok(client) => client
                         .in_operation(budget)
                         .collect_offerings(
                             has_search(&offerings).then_some(&offerings),
                             Representation::Terse,
-                            0,
+                            offerings.limit,
                             TraversalOptions {
                                 max_items: maximum_offerings,
                                 max_pages: 0,
                             },
                             &mut collected,
-                            true,
+                            Some(&mut refinements),
                         )
                         .await
                         .err(),
                     Err(error) => Some(error),
                 };
-                ServiceSearchResult {
-                    service,
-                    offerings: collected,
-                    issue,
-                }
+                (
+                    index,
+                    ServiceSearchDetails {
+                        refinements,
+                        result: ServiceSearchResult {
+                            service,
+                            offerings: collected,
+                            issue,
+                        },
+                    },
+                )
             }
         }))
-        .buffered(concurrency)
+        .buffer_unordered(concurrency)
         .collect::<Vec<_>>()
         .await;
-        Ok(results)
+        results.sort_unstable_by_key(|(index, _)| *index);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
     }
 }
 
@@ -630,6 +656,250 @@ mod tests {
             ServiceTransport.send(request).await
         }
     }
+    #[derive(Clone, Default)]
+    struct MixedRefinements(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl ServiceClientFactory for MixedRefinements {
+        fn create(&self, service: &DirectoryService) -> Result<ServiceClient, AgentError> {
+            ServiceClient::with_transport(&service.service_origin, Arc::new(self.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl Transport for MixedRefinements {
+        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+            use serde_json::json;
+            self.0.lock().unwrap().push(request.method.clone());
+            if request.url.ends_with("/.well-known/odp") {
+                let mut response = ServiceTransport.send(request).await?;
+                let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                let defs = body["search_capabilities"]["filters"]["inline"]
+                    .as_array_mut()
+                    .unwrap();
+                for (id, ty) in [
+                    ("label", "string"),
+                    ("price", "decimal"),
+                    ("omitted", "string"),
+                    ("repeated", "string"),
+                ] {
+                    defs.push(json!({"id":id,"type":ty,"operators":["eq"],"title":id,"description":id,"refinable":true}));
+                }
+                response.body = serde_json::to_vec(&body).unwrap();
+                return Ok(response);
+            }
+            if request.url.ends_with("/next") {
+                return Ok(HttpResponse {
+                    status: 429,
+                    headers: BTreeMap::from([("retry-after".into(), "60".into())]),
+                    body: vec![],
+                });
+            }
+            assert_eq!(request.method, "POST");
+            let page = json!({"odp_version":"1.0","items":[{"id":"a","name":"A"}],"next":"/next",
+            "refinements":[
+                {"filter_id":"available","values":[{"value":"true","count":1}]},
+                {"filter_id":"label","values":[{"value":"true","count":43,"count_relation":"lower_bound"}]},
+                {"filter_id":"local","values":[{"value":true,"count":3}]},
+                {"filter_id":"price","values":[{"value":"1.0","count":4},{"value":"1.00","count":5}]},
+                {"filter_id":"other","values":[{"value":"a","count":1}]},
+                {"filter_id":"repeated","values":[{"value":"a","count":1}]},
+                {"filter_id":"repeated","values":[{"value":"b","count":2}]}
+            ]});
+            Ok(odp_response(&serde_json::to_vec(&page).unwrap()))
+        }
+    }
+
+    #[tokio::test]
+    async fn isolates_refinements_and_keeps_independent_continuation_errors() {
+        use crate::RefinementIssueKind as Kind;
+        let transport = Arc::new(MixedRefinements::default());
+        let client =
+            ServiceClient::with_transport("https://one.example", transport.clone()).unwrap();
+        let request = FederatedSearchRequest {
+            max_services: 1,
+            offerings: OfferingSearchRequest {
+                collection_id: "plants".into(),
+                query: "plant".into(),
+                refinements: [
+                    "available",
+                    "label",
+                    "local",
+                    "price",
+                    "omitted",
+                    "repeated",
+                ]
+                .map(String::from)
+                .to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first = client
+            .search_offerings_details(&request.offerings, Representation::Terse)
+            .await
+            .unwrap();
+        assert_eq!(first.page.items.len(), 1);
+        assert_eq!(first.page.refinements.len(), 1);
+        let resolved = &first.refinements.resolved;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved[0].definition.filter_type,
+            odp_core::FilterType::String
+        );
+        assert_eq!(resolved[0].group, first.page.refinements[0]);
+        assert_eq!(resolved[0].group.filter_id, "label");
+        let bucket = &resolved[0].group.values[0];
+        assert_eq!(bucket.value, "true");
+        assert_eq!(bucket.count, 43);
+        assert_eq!(bucket.count_relation, "lower_bound");
+        let issues: Vec<_> = first
+            .refinements
+            .issues
+            .iter()
+            .map(|i| (i.filter_id.as_str(), i.kind))
+            .collect();
+        assert_eq!(
+            issues,
+            [
+                ("available", Kind::InvalidValue),
+                ("local", Kind::UnresolvedFilter),
+                ("price", Kind::DuplicateValue),
+                ("other", Kind::UnrequestedGroup),
+                ("repeated", Kind::DuplicateGroup)
+            ]
+        );
+        assert_eq!(*transport.0.lock().unwrap(), ["GET", "POST"]);
+        let agent = Agent::with_clients(
+            DirectoryClient::with_transport(Environment::Sandbox, Arc::new(DirectoryTransport)),
+            transport.clone(),
+        );
+        transport.0.lock().unwrap().clear();
+        let grouped = agent
+            .search_offerings_by_service_with_details(&request)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(grouped.refinements, first.refinements);
+        assert_eq!(grouped.result.offerings.items, first.page.items);
+        assert_eq!(grouped.result.offerings.refinements, first.page.refinements);
+        assert!(matches!(
+            grouped.result.issue,
+            Some(AgentError::Request { status: 429, .. })
+        ));
+        assert_eq!(*transport.0.lock().unwrap(), ["GET", "POST", "GET"]);
+        let plain = client
+            .search_offerings(&request.offerings, Representation::Terse)
+            .await
+            .unwrap();
+        assert_eq!(plain, first.page);
+        let legacy = agent
+            .search_offerings_by_service(&request)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(legacy.offerings, grouped.result.offerings);
+    }
+
+    fn assert_value_issue(error: &AgentError) {
+        let AgentError::Parse(odp_core::ParseError::Validation(error)) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(error.document_type, "Offering search request");
+        assert_eq!(error.issues.len(), 1);
+        let issue = &error.issues[0];
+        assert_eq!(issue.path, "/filters/0/value");
+        assert_eq!(issue.keyword, "value");
+        assert_eq!(
+            serde_json::json!(issue.params),
+            serde_json::json!({"id":"available","operator":"eq","expected":"boolean"})
+        );
+    }
+
+    #[derive(Default, Clone)]
+    struct ScheduledReads {
+        third_started: Arc<tokio::sync::Notify>,
+        urls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ServiceClientFactory for ScheduledReads {
+        fn create(&self, service: &DirectoryService) -> Result<ServiceClient, AgentError> {
+            ServiceClient::with_transport(&service.service_origin, Arc::new(self.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl Transport for ScheduledReads {
+        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+            if request.url.ends_with("/.well-known/odp") {
+                return ServiceTransport.send(request).await;
+            }
+            if request.url.contains("/odp/offerings") {
+                self.urls.lock().unwrap().push(request.url.clone());
+                if request.url.starts_with("https://one.example/") {
+                    self.third_started.notified().await;
+                } else if request.url.starts_with("https://three.example/") {
+                    self.third_started.notify_one();
+                }
+                return Ok(odp_response(br#"{"odp_version":"1.0","items":[{"id":"a","name":"A"},{"id":"b","name":"B"}],"next":"/more"}"#));
+            }
+            let directory = DirectoryTransport.send(request).await?;
+            let mut body: serde_json::Value = serde_json::from_slice(&directory.body).unwrap();
+            let mut third = body["items"][0].clone();
+            third["name"] = serde_json::json!("Three");
+            third["service_origin"] = serde_json::json!("https://three.example");
+            body["items"].as_array_mut().unwrap().push(third);
+            Ok(json_response(&serde_json::to_vec(&body).unwrap()))
+        }
+    }
+
+    #[tokio::test]
+    async fn refills_browse_slots_and_preserves_directory_order_and_page_limits() {
+        for limit in [0, 7] {
+            let reads = Arc::new(ScheduledReads::default());
+            let agent = Agent::with_clients(
+                DirectoryClient::with_transport(Environment::Sandbox, reads.clone()),
+                reads.clone(),
+            );
+            let request = FederatedSearchRequest {
+                concurrency: 2,
+                max_offerings_per_service: 1,
+                offerings: OfferingSearchRequest {
+                    limit,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let groups = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                agent.search_offerings_by_service(&request),
+            )
+            .await
+            .expect("third Service must start while first waits")
+            .unwrap();
+            let names: Vec<_> = groups.iter().map(|g| g.service.name.as_str()).collect();
+            assert_eq!(names, ["One", "Two", "Three"]);
+            for group in groups {
+                assert!(group.issue.is_none());
+                assert_eq!(group.offerings.items.len(), 1);
+            }
+            let urls = reads.urls.lock().unwrap();
+            assert_eq!(urls.len(), 3);
+            for url in urls.iter() {
+                let parsed = url::Url::parse(url).unwrap();
+                let limits: Vec<_> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| k == "limit")
+                    .map(|(_, v)| v)
+                    .collect();
+                if limit == 0 {
+                    assert!(limits.is_empty());
+                } else {
+                    assert_eq!(limits, ["7"]);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn each_service_validates_its_own_filter_before_search() {
         let factory = Arc::new(RecordingFactory::default());
@@ -640,10 +910,7 @@ mod tests {
         let request=FederatedSearchRequest{offerings:serde_json::from_value(serde_json::json!({"odp_version":"1.0","filters":[{"id":"available","operator":"eq","value":"true"}]})).unwrap(),..Default::default()};
         let groups = agent.search_offerings_by_service(&request).await.unwrap();
         assert_eq!(groups.len(), 2);
-        assert!(matches!(
-            groups[0].issue,
-            Some(AgentError::InvalidRequest(_))
-        ));
+        assert_value_issue(groups[0].issue.as_ref().unwrap());
         assert!(groups[0].offerings.items.is_empty());
         assert_eq!(groups[1].offerings.items[0].id, "two");
         let events = agent
@@ -651,10 +918,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events.len(), 2);
-        assert!(matches!(
-            events[0].issue,
-            Some(AgentError::InvalidRequest(_))
-        ));
+        assert_value_issue(events[0].issue.as_ref().unwrap());
         assert_eq!(events[1].offering.as_ref().unwrap().id, "two");
         let searches: Vec<_> = factory
             .urls()

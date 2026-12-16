@@ -379,7 +379,7 @@ mod selection {
             result.unwrap();
         } else {
             assert!(
-                matches!(result, Err(AgentError::InvalidRequest(_))),
+                matches!(&result, Err(AgentError::Parse(odp_core::ParseError::Validation(error))) if error.document_type == "Offering search request"),
                 "{result:?}"
             );
         }
@@ -402,6 +402,59 @@ mod selection {
             {"id":"kind","type":"string","operators":["eq","in","exists"],"title":"Kind","description":"Kind","refinable":true},
             {"id":"colour","type":"string","operators":["eq"],"title":"Colour","description":"Colour"}
         ]},"sorts":{"inline":[serde_json::from_str::<Value>(&sort("by-kind","kind")).unwrap()]}})
+    }
+
+    #[tokio::test]
+    async fn reports_selector_guidance_without_dispatch() {
+        for (fields, path, keyword, params) in [
+            (
+                json!({"filters":[{"id":"kind","operator":"eq","value":"red"},{"id":"missing","operator":"eq","value":"red"}]}),
+                "/filters/1/id",
+                "filter",
+                json!({"id":"missing"}),
+            ),
+            (
+                json!({"filters":[{"id":"colour","operator":"in","value":["red"]}]}),
+                "/filters/0/operator",
+                "operator",
+                json!({"id":"colour","operator":"in","allowed":["eq"]}),
+            ),
+            (
+                json!({"filters":[{"id":"kind","operator":"eq","value":12}]}),
+                "/filters/0/value",
+                "value",
+                json!({"id":"kind","operator":"eq","expected":"string"}),
+            ),
+            (
+                json!({"sort":"missing"}),
+                "/sort",
+                "sort",
+                json!({"id":"missing"}),
+            ),
+            (
+                json!({"refinements":["kind","colour","missing"]}),
+                "/refinements",
+                "refinement",
+                json!({"ids":["colour","missing"]}),
+            ),
+        ] {
+            let stub = serving(document(&catalog().to_string()), vec![]);
+            let error = client(&stub)
+                .search_offerings(&selection(fields), Representation::Terse)
+                .await
+                .unwrap_err();
+            let AgentError::Parse(odp_core::ParseError::Validation(error)) = error else {
+                panic!("{error:?}")
+            };
+            assert_eq!(error.document_type, "Offering search request");
+            assert_eq!(error.issues.len(), 1);
+            let issue = &error.issues[0];
+            assert_eq!(issue.path, path);
+            assert_eq!(issue.keyword, keyword);
+            assert_eq!(json!(issue.params), params);
+            assert_eq!(stub.count(), 1);
+            assert_eq!(stub.requests()[0].method, "GET");
+        }
     }
 
     #[tokio::test]

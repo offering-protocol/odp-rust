@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use odp_core::{
     Collection, FilterDefinition, FilterOperator, FilterType, OfferingSearchRequest, Operation,
-    SearchCapabilities, SortDefinition, normalize_agent_response, parse_filter_definition_page,
+    ParseError, RefinementGroup, SearchCapabilities, SortDefinition, ValidationError,
+    ValidationIssue, normalize_agent_response, parse_filter_definition_page,
     parse_sort_definition_page,
 };
 use url::Url;
@@ -416,14 +417,127 @@ fn validate_sort_page(data: &[u8]) -> Result<(), AgentError> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedRefinement {
+    pub definition: FilterDefinition,
+    pub group: RefinementGroup,
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefinementIssueKind {
+    InvalidValue,
+    DuplicateValue,
+    UnresolvedFilter,
+    UnrequestedGroup,
+    DuplicateGroup,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefinementIssue {
+    pub filter_id: String,
+    pub kind: RefinementIssueKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RefinementDetails {
+    pub resolved: Vec<ResolvedRefinement>,
+    pub issues: Vec<RefinementIssue>,
+}
+
+impl SearchCapabilityCatalog {
+    pub(crate) fn normalize_refinements(
+        &self,
+        requested: &[String],
+        groups: &mut Vec<RefinementGroup>,
+    ) -> RefinementDetails {
+        use RefinementIssueKind as Kind;
+        let mut details = RefinementDetails::default();
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for group in groups.iter() {
+            if !seen.insert(&group.filter_id) {
+                duplicates.insert(group.filter_id.clone());
+            }
+        }
+        let mut reported = BTreeSet::new();
+        groups.retain(|group| {
+            let id = &group.filter_id;
+            let kind = if !requested.contains(id) {
+                Kind::UnrequestedGroup
+            } else if duplicates.contains(id) {
+                Kind::DuplicateGroup
+            } else if let Some(definition) = self.filters.get(id).filter(|d| d.refinable) {
+                let ty = definition.filter_type;
+                if !group.values.iter().all(|b| accepts(ty, &b.value)) {
+                    Kind::InvalidValue
+                } else if !distinct_buckets(ty, group) {
+                    Kind::DuplicateValue
+                } else {
+                    details.resolved.push(ResolvedRefinement {
+                        definition: definition.clone(),
+                        group: group.clone(),
+                    });
+                    return true;
+                }
+            } else {
+                Kind::UnresolvedFilter
+            };
+            if reported.insert(id.clone()) {
+                details.issues.push(RefinementIssue {
+                    filter_id: id.clone(),
+                    kind,
+                });
+            }
+            false
+        });
+        details
+    }
+}
+
+fn distinct_buckets(ty: FilterType, group: &RefinementGroup) -> bool {
+    if matches!(ty, FilterType::Decimal | FilterType::DateTime) {
+        let values: Vec<_> = group.values.iter().map(|b| b.value.clone()).collect();
+        return distinct_values(ty, &values);
+    }
+    group.values.iter().enumerate().all(|(i, bucket)| {
+        group.values[..i].iter().all(|prior| {
+            if ty == FilterType::Number && (bucket.value.is_f64() || prior.value.is_f64()) {
+                bucket.value.as_f64() != prior.value.as_f64()
+            } else {
+                bucket.value != prior.value
+            }
+        })
+    })
+}
+
+fn selection_error<const N: usize>(
+    path: String,
+    keyword: &str,
+    params: [(&str, serde_json::Value); N],
+) -> AgentError {
+    AgentError::Parse(ParseError::Validation(ValidationError {
+        document_type: "Offering search request".into(),
+        issues: vec![ValidationIssue {
+            path,
+            keyword: keyword.into(),
+            message: "Unsupported Offering search constraint".into(),
+            params: params
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+        }],
+    }))
+}
+
 impl ServiceClient {
     pub(crate) async fn validate_selection(
         &self,
         inspection: &Inspection,
         request: &OfferingSearchRequest,
-    ) -> Result<(), AgentError> {
+    ) -> Result<SearchCapabilityCatalog, AgentError> {
         if request.filters.is_empty() && request.refinements.is_empty() && request.sort.is_empty() {
-            return Ok(());
+            return Ok(SearchCapabilityCatalog::default());
         }
         let scoped = !request.collection_id.is_empty();
         let collection = if scoped
@@ -445,20 +559,27 @@ impl ServiceClient {
             .resolve_search_capabilities(inspection, collection.as_ref())
             .await?;
         let missing_collection = scoped && collection.is_none();
-        for filter in &request.filters {
+        use serde_json::json;
+        for (index, filter) in request.filters.iter().enumerate() {
             let definition = catalog.filters.get(&filter.id);
             if let Some(definition) = definition {
                 if !definition.operators.contains(&filter.operator) {
-                    return Err(AgentError::InvalidRequest(format!(
-                        "Unsupported operator for filter {}",
-                        filter.id
-                    )));
+                    return Err(selection_error(
+                        format!("/filters/{index}/operator"),
+                        "operator",
+                        [
+                            ("id", json!(filter.id)),
+                            ("operator", json!(filter.operator)),
+                            ("allowed", json!(definition.operators)),
+                        ],
+                    ));
                 }
             } else if !filters.may_resolve(&filter.id, missing_collection) {
-                return Err(AgentError::InvalidRequest(format!(
-                    "Unknown filter {}",
-                    filter.id
-                )));
+                return Err(selection_error(
+                    format!("/filters/{index}/id"),
+                    "filter",
+                    [("id", json!(filter.id))],
+                ));
             }
             let scalar = |v: &serde_json::Value| {
                 !v.is_array() && definition.is_none_or(|d| accepts(d.filter_type, v))
@@ -472,32 +593,50 @@ impl ServiceClient {
                 _ => scalar(&filter.value),
             };
             if !valid {
-                return Err(AgentError::InvalidRequest(format!(
-                    "Invalid value for filter {}",
-                    filter.id
-                )));
+                let expected = if filter.operator == FilterOperator::Exists {
+                    json!("boolean")
+                } else {
+                    definition.map_or_else(|| json!("scalar"), |d| json!(d.filter_type))
+                };
+                return Err(selection_error(
+                    format!("/filters/{index}/value"),
+                    "value",
+                    [
+                        ("id", json!(filter.id)),
+                        ("operator", json!(filter.operator)),
+                        ("expected", expected),
+                    ],
+                ));
             }
         }
         if !request.sort.is_empty()
             && !catalog.sorts.contains_key(&request.sort)
             && !sorts.may_resolve(&request.sort, missing_collection)
         {
-            return Err(AgentError::InvalidRequest(format!(
-                "Unknown sort {}",
-                request.sort
-            )));
+            return Err(selection_error(
+                "/sort".into(),
+                "sort",
+                [("id", json!(request.sort))],
+            ));
         }
-        for id in &request.refinements {
-            if !catalog.filters.get(id).map_or_else(
-                || filters.may_resolve(id, missing_collection),
-                |f| f.refinable,
-            ) {
-                return Err(AgentError::InvalidRequest(format!(
-                    "Unsupported refinement {id}"
-                )));
-            }
+        let unsupported: Vec<_> = request
+            .refinements
+            .iter()
+            .filter(|id| {
+                !catalog.filters.get(*id).map_or_else(
+                    || filters.may_resolve(id, missing_collection),
+                    |f| f.refinable,
+                )
+            })
+            .collect();
+        if !unsupported.is_empty() {
+            return Err(selection_error(
+                "/refinements".into(),
+                "refinement",
+                [("ids", json!(unsupported))],
+            ));
         }
-        Ok(())
+        Ok(catalog)
     }
 }
 
