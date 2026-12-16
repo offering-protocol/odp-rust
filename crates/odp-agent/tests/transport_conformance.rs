@@ -691,8 +691,8 @@ async fn classifies_oversized_successes_through_discovery_and_catalog_reads() {
             .await
             .unwrap();
         assert!(matches!(
-            results[0].result,
-            Err(AgentError::ResponseTooLarge { limit: 65_536 })
+            results[0].issue,
+            Some(AgentError::ResponseTooLarge { limit: 65_536 })
         ));
         assert_eq!(large.requests().len(), 6);
     }
