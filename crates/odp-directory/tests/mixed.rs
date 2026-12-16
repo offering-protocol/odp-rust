@@ -830,7 +830,7 @@ async fn rejects_invalid_envelopes_and_transport_failures() {
     stub.reply(
         429,
         json!({"detail":"rate limited"}),
-        BTreeMap::from([("retry-after".to_owned(), "5".to_owned())]),
+        BTreeMap::from([("retry-after".to_owned(), "60".to_owned())]),
     );
     assert!(matches!(
         client.search(&ResourceSearchRequest::default()).await,

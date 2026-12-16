@@ -185,6 +185,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "chunked_transfer"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -977,6 +986,7 @@ name = "odp-agent"
 version = "0.6.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures",
  "getrandom 0.4.4",
  "httpdate",
@@ -1024,6 +1034,8 @@ name = "odp-directory"
 version = "0.6.0"
 dependencies = [
  "async-trait",
+ "getrandom 0.4.4",
+ "httpdate",
  "odp-core",
  "reqwest",
  "serde",

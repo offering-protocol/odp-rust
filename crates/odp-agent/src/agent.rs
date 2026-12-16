@@ -62,6 +62,11 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn with_read_retry_policy(mut self, policy: crate::ReadRetryPolicy) -> Self {
+        self.directory = self.directory.with_read_retry_policy(policy);
+        self
+    }
+
     pub fn new(environment: Environment) -> Result<Self, AgentError> {
         let directory = DirectoryClient::new(environment)?;
         Ok(Self {
@@ -117,8 +122,9 @@ impl Agent {
             "max_offerings_per_service",
         )?;
         let concurrency = bounded(request.concurrency, 4, 16, "concurrency")?;
-        let services = self
-            .directory
+        let (directory, budget) = self.directory.for_read();
+        let budget = &budget;
+        let services = directory
             .collect_services(
                 &request.services,
                 IterationOptions {
@@ -135,6 +141,7 @@ impl Agent {
                 let mut collected = OfferingSearchResult::default();
                 let issue = match factory.create(&service) {
                     Ok(client) => client
+                        .in_operation(budget)
                         .collect_offerings(
                             has_search(&offerings).then_some(&offerings),
                             Representation::Terse,
@@ -207,7 +214,14 @@ mod tests {
     impl Transport for ServiceTransport {
         async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
             if request.url.ends_with("/.well-known/odp") {
-                return Ok(odp_response(br#"{"description":"Plants","http":{"endpoint_base":"/odp"},"language":"en","localizations":["en"],"name":"Plants","odp_version":"1.0","operations":[{"authentication":"not-required","name":"get-offering"},{"authentication":"not-required","name":"list-offerings"},{"authentication":"not-required","name":"search-offerings"}]}"#));
+                let mut doc = serde_json::json!({"description":"Plants","http":{"endpoint_base":"/odp"},"language":"en","localizations":["en"],"name":"Plants","odp_version":"1.0","operations":[{"authentication":"not-required","name":"get-offering"},{"authentication":"not-required","name":"list-offerings"},{"authentication":"not-required","name":"search-offerings"}]});
+                let kind = if request.url.starts_with("https://one.example") {
+                    "boolean"
+                } else {
+                    "string"
+                };
+                doc["search_capabilities"] = serde_json::json!({"filters":{"inline":[{"id":"available","title":"Available","description":"Availability","type":kind,"operators":["eq"],"refinable":true}]}});
+                return Ok(odp_response(&serde_json::to_vec(&doc).unwrap()));
             }
             if request.url.ends_with("?cursor=a%2Fb") {
                 return Ok(odp_response(br#"{"items":[{"id":"extra","name":"Extra"},{"id":"third","name":"Third"}],"odp_version":"1.0"}"#));
@@ -279,6 +293,7 @@ mod tests {
         let request = FederatedSearchRequest {
             max_offerings_per_service: 2,
             offerings: OfferingSearchRequest {
+                query: "plant".into(),
                 refinements: vec!["available".into()],
                 ..Default::default()
             },
@@ -519,6 +534,7 @@ mod tests {
                     ..Default::default()
                 };
                 if search {
+                    request.offerings.query = "plant".into();
                     request.offerings.refinements.push("available".into());
                 }
                 let mut calls = vec![if search { "POST" } else { "GET" }];
@@ -613,5 +629,162 @@ mod tests {
             self.urls.lock().unwrap().push(request.url.clone());
             ServiceTransport.send(request).await
         }
+    }
+    #[tokio::test]
+    async fn each_service_validates_its_own_filter_before_search() {
+        let factory = Arc::new(RecordingFactory::default());
+        let agent = Agent::with_clients(
+            DirectoryClient::with_transport(Environment::Sandbox, Arc::new(DirectoryTransport)),
+            factory.clone(),
+        );
+        let request=FederatedSearchRequest{offerings:serde_json::from_value(serde_json::json!({"odp_version":"1.0","filters":[{"id":"available","operator":"eq","value":"true"}]})).unwrap(),..Default::default()};
+        let groups = agent.search_offerings_by_service(&request).await.unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(matches!(
+            groups[0].issue,
+            Some(AgentError::InvalidRequest(_))
+        ));
+        assert!(groups[0].offerings.items.is_empty());
+        assert_eq!(groups[1].offerings.items[0].id, "two");
+        let events = agent
+            .search_offerings_across_services(&request)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0].issue,
+            Some(AgentError::InvalidRequest(_))
+        ));
+        assert_eq!(events[1].offering.as_ref().unwrap().id, "two");
+        let searches: Vec<_> = factory
+            .urls()
+            .into_iter()
+            .filter(|url| url.contains("/offerings/search"))
+            .collect();
+        assert_eq!(searches.len(), 2);
+        assert!(
+            searches
+                .iter()
+                .all(|url| url.starts_with("https://two.example/"))
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Reads(Arc<std::sync::Mutex<Vec<HttpRequest>>>);
+    impl ServiceClientFactory for Reads {
+        fn create(&self, s: &DirectoryService) -> Result<ServiceClient, AgentError> {
+            ServiceClient::with_transport(&s.service_origin, Arc::new(self.clone()))
+        }
+    }
+    #[async_trait]
+    impl Transport for Reads {
+        async fn send(&self, r: HttpRequest) -> Result<HttpResponse, TransportError> {
+            let attempt = {
+                let mut log = self.0.lock().unwrap();
+                log.push(r.clone());
+                log.iter().filter(|v| **v == r).count()
+            };
+            let transient = || HttpResponse {
+                status: 429,
+                headers: [("retry-after".into(), "0".into())].into(),
+                body: vec![],
+            };
+            if r.url.contains("/v1/services/search") {
+                if attempt == 1 {
+                    return Ok(transient());
+                }
+                return DirectoryTransport.send(r).await;
+            }
+            if r.url.ends_with("/.well-known/odp") {
+                return Ok(odp_response(br#"{"description":"Plants","http":{"endpoint_base":"/odp"},"language":"en","localizations":["en"],"name":"Plants","odp_version":"1.0","operations":[{"authentication":"not-required","name":"get-offering"},{"authentication":"not-required","name":"list-offerings"},{"authentication":"not-required","name":"list-collections"},{"authentication":"not-required","name":"list-collection-offerings"}]}"#));
+            }
+            assert_eq!(r.method, "GET");
+            if r.url.ends_with("/next") {
+                return Ok(transient());
+            }
+            assert!(r.url.contains("/odp/collections/plants/offerings?"));
+            Ok(odp_response(
+                br#"{"odp_version":"1.0","items":[{"id":"p","name":"Plant"}],"next":"/next"}"#,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_browse_shares_directory_and_concurrent_continuation_retries() {
+        let reads = Arc::new(Reads::default());
+        let agent = Agent::with_clients(
+            DirectoryClient::with_transport(Environment::Sandbox, reads.clone()),
+            reads.clone(),
+        );
+        let request = FederatedSearchRequest {
+            offerings: OfferingSearchRequest {
+                collection_id: "plants".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let grouped = agent.search_offerings_by_service(&request).await.unwrap();
+        assert_eq!(grouped.len(), 2);
+        for result in grouped {
+            assert_eq!(result.offerings.items.len(), 1);
+            assert!(matches!(
+                result.issue,
+                Some(AgentError::Request { status: 429, .. })
+            ));
+        }
+        let flat = agent
+            .search_offerings_across_services(&request)
+            .await
+            .unwrap();
+        assert_eq!(flat.len(), 4);
+        assert_eq!(flat.iter().filter(|v| v.issue.is_some()).count(), 2);
+        let calls = reads.0.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.url.contains("/v1/services/search"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.url.contains("/collections/plants/offerings"))
+                .count(),
+            4
+        );
+        assert_eq!(calls.iter().filter(|r| r.url.ends_with("/next")).count(), 9);
+    }
+
+    #[tokio::test]
+    async fn direct_collection_browse_preserves_limit_without_search() {
+        let reads = Arc::new(Reads::default());
+        let client = ServiceClient::with_transport("https://one.example", reads.clone())
+            .unwrap()
+            .with_read_retry_policy(crate::ReadRetryPolicy::disabled());
+        let mut request = OfferingSearchRequest {
+            collection_id: "plants".into(),
+            limit: 7,
+            ..Default::default()
+        };
+        let page = client
+            .search_offerings(&request, Representation::Terse)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(matches!(
+            client.continue_offerings(&page.next).await,
+            Err(AgentError::Request { status: 429, .. })
+        ));
+        request.include_descendants = true;
+        assert!(matches!(
+            client
+                .search_offerings(&request, Representation::Terse)
+                .await,
+            Err(AgentError::InvalidRequest(_))
+        ));
+        let calls = reads.0.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].url.contains("limit=7"));
     }
 }
