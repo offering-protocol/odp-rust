@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::{
     Cache, CacheFallbacks, CacheKey, CachePartition, CacheRecord, CacheRequest, CacheResource,
-    CacheScope, SecureTransport, default_cache,
+    CacheScope, RefinementDetails, SecureTransport, default_cache,
 };
 
 const MEDIA_TYPE: &str = "application/odp+json";
@@ -35,6 +35,12 @@ const MAX_TRAVERSAL_PAGES: usize = 16;
 pub struct OfferingSearchResult {
     pub items: Vec<Offering>,
     pub refinements: Vec<RefinementGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OfferingSearchDetails {
+    pub page: OfferingPage<Offering>,
+    pub refinements: RefinementDetails,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +322,17 @@ impl ServiceClient {
         request: &OfferingSearchRequest,
         representation: Representation,
     ) -> Result<OfferingPage<Offering>, AgentError> {
+        Ok(self
+            .search_offerings_details(request, representation)
+            .await?
+            .page)
+    }
+
+    pub async fn search_offerings_details(
+        &self,
+        request: &OfferingSearchRequest,
+        representation: Representation,
+    ) -> Result<OfferingSearchDetails, AgentError> {
         if request.query.is_empty() && request.filters.is_empty() {
             if request.include_descendants
                 || !request.sort.is_empty()
@@ -325,7 +342,7 @@ impl ServiceClient {
                     "Search modifiers require a query or filters".into(),
                 ));
             }
-            return if request.collection_id.is_empty() {
+            let page = if request.collection_id.is_empty() {
                 self.list_offerings(representation, request.limit).await
             } else {
                 self.list_collection_offerings(
@@ -334,7 +351,11 @@ impl ServiceClient {
                     request.limit,
                 )
                 .await
-            };
+            }?;
+            return Ok(OfferingSearchDetails {
+                page,
+                refinements: RefinementDetails::default(),
+            });
         }
         let mut normalized;
         let request = if request.odp_version.is_empty() {
@@ -350,7 +371,7 @@ impl ServiceClient {
             .map_err(|e| AgentError::InvalidRequest(e.to_string()))?;
         let read = self.for_read();
         let inspection = read.require_operation(Operation::SearchOfferings).await?;
-        read.validate_selection(&inspection, &parsed).await?;
+        let catalog = read.validate_selection(&inspection, &parsed).await?;
         let data = read
             .post_search(
                 &inspection,
@@ -359,7 +380,9 @@ impl ServiceClient {
                 representation,
             )
             .await?;
-        Ok(parse_agent_offering_search_response(&data)?)
+        let mut page = parse_agent_offering_search_response(&data)?;
+        let refinements = catalog.normalize_refinements(&parsed.refinements, &mut page.refinements);
+        Ok(OfferingSearchDetails { page, refinements })
     }
 
     pub async fn continue_collections(&self, next: &str) -> Result<Page<Collection>, AgentError> {
@@ -432,7 +455,7 @@ impl ServiceClient {
         options: TraversalOptions,
     ) -> Result<Vec<Offering>, AgentError> {
         let mut result = OfferingSearchResult::default();
-        self.collect_offerings(None, representation, limit, options, &mut result, false)
+        self.collect_offerings(None, representation, limit, options, &mut result, None)
             .await?;
         Ok(result.items)
     }
@@ -456,15 +479,8 @@ impl ServiceClient {
         options: TraversalOptions,
     ) -> Result<OfferingSearchResult, AgentError> {
         let mut result = OfferingSearchResult::default();
-        self.collect_offerings(
-            Some(request),
-            representation,
-            0,
-            options,
-            &mut result,
-            false,
-        )
-        .await?;
+        self.collect_offerings(Some(request), representation, 0, options, &mut result, None)
+            .await?;
         Ok(result)
     }
 
@@ -495,11 +511,20 @@ impl ServiceClient {
         limit: usize,
         options: TraversalOptions,
         result: &mut OfferingSearchResult,
-        federated: bool,
+        federated: Option<&mut RefinementDetails>,
     ) -> Result<(), AgentError> {
         let read = self.for_read();
+        let is_federated = federated.is_some();
         let (mut page, fallback) = if let Some(request) = search {
-            let mut page = read.search_offerings(request, representation).await?;
+            let OfferingSearchDetails {
+                mut page,
+                refinements,
+            } = read
+                .search_offerings_details(request, representation)
+                .await?;
+            if let Some(details) = federated {
+                *details = refinements;
+            }
             result.refinements = std::mem::take(&mut page.refinements);
             (
                 page,
@@ -527,7 +552,7 @@ impl ServiceClient {
             }
             if page_number + 1 < maximum_pages {
                 page = read.continue_offerings_with(&page.next, fallback).await?;
-                if federated && !page.refinements.is_empty() {
+                if is_federated && !page.refinements.is_empty() {
                     return Err(AgentError::InvalidResponse(
                         "Offering continuation must omit refinements".into(),
                     ));

@@ -127,7 +127,10 @@ for event in events {
 ```
 
 The Agent searches the canonical Directory, then queries the selected Services with bounded
-concurrency. Result order remains deterministic. Each `DiscoveryEvent` contains either an Offering
+concurrency. Each completion frees a slot for another Service. Results follow Directory order.
+The optional `offerings.limit` controls the Service page size for browse and search. Zero omits
+the wire limit. The independent `max_offerings_per_service` caps collected items.
+Each `DiscoveryEvent` contains either an Offering
 or a Service-specific issue, allowing one unavailable Service to be reported without failing every
 successful Service. When the Offering request has no query, filters, refinements, sort, descendant
 selection, or Collection identifier, the Agent lists Offerings instead of requiring Service-side
@@ -142,6 +145,15 @@ independently. A continuation failure preserves the validated items and first-pa
 A first-page failure leaves both vectors empty. The flattened stream places a typed issue
 immediately after the affected Service’s items. Use `search_all_offerings` or
 `search_offerings_across_services` when only items or discovery events are needed.
+
+Use `ServiceClient::search_offerings_details` for one page or
+`Agent::search_offerings_by_service_with_details` for grouped results. Both expose
+`refinements.resolved` with the effective definition and accepted group, and
+`refinements.issues` with a filter identifier and rejection kind. Ordinary search methods
+also omit rejected groups. An omitted requested group is allowed. `UnresolvedFilter`
+means the client could not establish the definition. A grouped result can carry both
+refinement issues and a continuation error in `result.issue`. Accepted counts describe
+the initial search even when a continuation fails.
 
 ## Actions and protocol composition
 
@@ -187,7 +199,18 @@ members. Sorting, refinements and descendant search require a query or filters.
 
 Direct and federated Offering searches validate filters, sorts and refinements against
 each Service's effective capabilities before sending a search. A known contradiction
-returns `AgentError::InvalidRequest` for that Service. Unknown identifiers remain
+returns `AgentError::Parse(ParseError::Validation(error))` with `error.document_type` equal to
+`"Offering search request"`. Check this discriminator before handling response validation errors.
+The issue's `path` identifies the request field. Its `keyword` and `params` describe the constraint.
+
+| Keyword | Parameters |
+| --- | --- |
+| `filter` or `sort` | `id` |
+| `operator` | `id`, `operator`, `allowed` (operator list) |
+| `value` | `id`, `operator`, `expected` (value type) |
+| `refinement` | `ids` (unsupported identifiers in request order) |
+
+Unknown identifiers remain
 eligible when the Collection scope cannot be read because the Service lacks
 `get-collection`, or when the corresponding capability source is incomplete.
 Quarantined identifiers remain unavailable. Values in an `in` filter must be distinct
