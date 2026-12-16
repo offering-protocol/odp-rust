@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 event.service.name, offering.name, offering.id
             );
         } else if let Some(issue) = event.issue {
-            println!("- {}: unavailable ({issue})", event.service.name);
+            println!("- {}: discovery incomplete ({issue})", event.service.name);
         }
     }
 

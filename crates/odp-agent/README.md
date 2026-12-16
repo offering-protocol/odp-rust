@@ -137,7 +137,10 @@ Use `ServiceClient::search_all_offerings_with_refinements` for a bounded search 
 or `Agent::search_offerings_by_service` for one result per Service in Directory order. Each successful
 result contains the collected items and the initial page's refinement groups. Counts describe the
 complete search even when the item limit stops traversal early. A Service that omits groups returns
-an empty vector. A failed Service has its own error. Use `search_all_offerings` or
+an empty vector. Read `ServiceSearchResult.offerings` and check `issue: Option<AgentError>`
+independently. A continuation failure preserves the validated items and first-page groups.
+A first-page failure leaves both vectors empty. The flattened stream places a typed issue
+immediately after the affected Service’s items. Use `search_all_offerings` or
 `search_offerings_across_services` when only items or discovery events are needed.
 
 ## Actions and protocol composition
@@ -151,7 +154,8 @@ protocol clients before making the resolved HTTP request.
 Inspection, catalog reads, discovery and `resolve_action` report oversized successful responses
 as `AgentError::ResponseTooLarge { limit }`. The OpenAPI document limit is 1 MiB. An oversized or interrupted
 HTTP error body retains its status in `AgentError::Request`. Use `search_offerings_by_service`
-for typed per-Service failures. Individual issues in `DiscoveryEvent` are strings.
+for typed per-Service failures. Match `DiscoveryEvent.issue` on `AgentError` or use its
+`Display` implementation for text. Events own the error and do not implement `Clone` or `PartialEq`.
 Custom transports that return opaque errors must implement the classified transport methods
 to supply size information.
 

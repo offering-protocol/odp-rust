@@ -31,7 +31,7 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_TRAVERSAL_ITEMS: usize = 10_000;
 const MAX_TRAVERSAL_PAGES: usize = 16;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct OfferingSearchResult {
     pub items: Vec<Offering>,
     pub refinements: Vec<RefinementGroup>,
@@ -375,9 +375,10 @@ impl ServiceClient {
         limit: usize,
         options: TraversalOptions,
     ) -> Result<Vec<Offering>, AgentError> {
-        let mut page = self.list_offerings(representation, limit).await?;
-        self.collect_offerings(&mut page, options, self.cache_fallbacks.offering)
-            .await
+        let mut result = OfferingSearchResult::default();
+        self.collect_offerings(None, representation, limit, options, &mut result, false)
+            .await?;
+        Ok(result.items)
     }
 
     pub async fn search_all_offerings(
@@ -398,12 +399,17 @@ impl ServiceClient {
         representation: Representation,
         options: TraversalOptions,
     ) -> Result<OfferingSearchResult, AgentError> {
-        let mut page = self.search_offerings(request, representation).await?;
-        let refinements = std::mem::take(&mut page.refinements);
-        let items = self
-            .collect_offerings(&mut page, options, self.cache_fallbacks.search)
-            .await?;
-        Ok(OfferingSearchResult { items, refinements })
+        let mut result = OfferingSearchResult::default();
+        self.collect_offerings(
+            Some(request),
+            representation,
+            0,
+            options,
+            &mut result,
+            false,
+        )
+        .await?;
+        Ok(result)
     }
 
     async fn collect_collections(
@@ -426,24 +432,45 @@ impl ServiceClient {
         Ok(result)
     }
 
-    async fn collect_offerings(
+    pub(crate) async fn collect_offerings(
         &self,
-        page: &mut OfferingPage<Offering>,
+        search: Option<&OfferingSearchRequest>,
+        representation: Representation,
+        limit: usize,
         options: TraversalOptions,
-        fallback: Duration,
-    ) -> Result<Vec<Offering>, AgentError> {
+        result: &mut OfferingSearchResult,
+        federated: bool,
+    ) -> Result<(), AgentError> {
+        let (mut page, fallback) = if let Some(request) = search {
+            let mut page = self.search_offerings(request, representation).await?;
+            result.refinements = std::mem::take(&mut page.refinements);
+            (page, self.cache_fallbacks.search)
+        } else {
+            (
+                self.list_offerings(representation, limit).await?,
+                self.cache_fallbacks.offering,
+            )
+        };
         let (maximum_items, maximum_pages) = traversal_bounds(options)?;
-        let mut result = Vec::new();
         for page_number in 0..maximum_pages {
-            result.extend(page.items.drain(..).take(maximum_items - result.len()));
-            if result.len() == maximum_items || page.next.is_empty() {
-                return Ok(result);
+            result.items.extend(
+                page.items
+                    .drain(..)
+                    .take(maximum_items - result.items.len()),
+            );
+            if result.items.len() == maximum_items || page.next.is_empty() {
+                return Ok(());
             }
             if page_number + 1 < maximum_pages {
-                *page = self.continue_offerings_with(&page.next, fallback).await?;
+                page = self.continue_offerings_with(&page.next, fallback).await?;
+                if federated && !page.refinements.is_empty() {
+                    return Err(AgentError::InvalidResponse(
+                        "Offering continuation must omit refinements".into(),
+                    ));
+                }
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     async fn get_collection_page(

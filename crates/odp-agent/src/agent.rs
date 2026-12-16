@@ -29,9 +29,9 @@ pub struct FederatedSearchRequest {
     pub services: SearchRequest,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct DiscoveryEvent {
-    pub issue: Option<String>,
+    pub issue: Option<AgentError>,
     pub offering: Option<Offering>,
     pub service: DirectoryService,
 }
@@ -39,7 +39,9 @@ pub struct DiscoveryEvent {
 #[derive(Debug)]
 pub struct ServiceSearchResult {
     pub service: DirectoryService,
-    pub result: Result<OfferingSearchResult, AgentError>,
+    pub offerings: OfferingSearchResult,
+    /// A failed continuation leaves all previously validated pages in `offerings`.
+    pub issue: Option<AgentError>,
 }
 
 impl From<DirectoryError> for AgentError {
@@ -83,27 +85,24 @@ impl Agent {
         &self,
         request: &FederatedSearchRequest,
     ) -> Result<Vec<DiscoveryEvent>, AgentError> {
-        Ok(self
-            .search_offerings_by_service(request)
-            .await?
-            .into_iter()
-            .flat_map(|ServiceSearchResult { service, result }| match result {
-                Ok(offerings) => offerings
-                    .items
-                    .into_iter()
-                    .map(|offering| DiscoveryEvent {
-                        issue: None,
-                        offering: Some(offering),
-                        service: service.clone(),
-                    })
-                    .collect(),
-                Err(error) => vec![DiscoveryEvent {
-                    issue: Some(error.to_string()),
+        let mut events = Vec::new();
+        for result in self.search_offerings_by_service(request).await? {
+            for offering in result.offerings.items {
+                events.push(DiscoveryEvent {
+                    issue: None,
+                    offering: Some(offering),
+                    service: result.service.clone(),
+                });
+            }
+            if let Some(issue) = result.issue {
+                events.push(DiscoveryEvent {
+                    issue: Some(issue),
                     offering: None,
-                    service,
-                }],
-            })
-            .collect())
+                    service: result.service,
+                });
+            }
+        }
+        Ok(events)
     }
 
     pub async fn search_offerings_by_service(
@@ -133,41 +132,35 @@ impl Agent {
         let results = stream::iter(services.into_iter().map(|service| {
             let offerings = offerings.clone();
             async move {
-                let result =
-                    search_service(factory.as_ref(), &service, &offerings, maximum_offerings).await;
-                ServiceSearchResult { service, result }
+                let mut collected = OfferingSearchResult::default();
+                let issue = match factory.create(&service) {
+                    Ok(client) => client
+                        .collect_offerings(
+                            has_search(&offerings).then_some(&offerings),
+                            Representation::Terse,
+                            0,
+                            TraversalOptions {
+                                max_items: maximum_offerings,
+                                max_pages: 0,
+                            },
+                            &mut collected,
+                            true,
+                        )
+                        .await
+                        .err(),
+                    Err(error) => Some(error),
+                };
+                ServiceSearchResult {
+                    service,
+                    offerings: collected,
+                    issue,
+                }
             }
         }))
         .buffered(concurrency)
         .collect::<Vec<_>>()
         .await;
         Ok(results)
-    }
-}
-
-async fn search_service(
-    factory: &dyn ServiceClientFactory,
-    service: &DirectoryService,
-    request: &OfferingSearchRequest,
-    maximum: usize,
-) -> Result<OfferingSearchResult, AgentError> {
-    let client = factory.create(service)?;
-    let traversal = TraversalOptions {
-        max_items: maximum,
-        max_pages: 0,
-    };
-    if has_search(request) {
-        client
-            .search_all_offerings_with_refinements(request, Representation::Terse, traversal)
-            .await
-    } else {
-        let items = client
-            .list_all_offerings(Representation::Terse, 0, traversal)
-            .await?;
-        Ok(OfferingSearchResult {
-            items,
-            refinements: Vec::new(),
-        })
     }
 }
 
@@ -298,7 +291,8 @@ mod tests {
             ("Two", serde_json::json!("true"), 70),
         ]) {
             assert_eq!(service.service.name, name);
-            let result = service.result.unwrap();
+            assert!(service.issue.is_none());
+            let result = service.offerings;
             assert_eq!(result.items.len(), 2);
             assert_eq!(result.items[1].id, "extra");
             assert_eq!(result.refinements.len(), 1);
@@ -382,8 +376,8 @@ mod tests {
             .search_offerings_by_service(&FederatedSearchRequest::default())
             .await
             .unwrap();
-        assert!(results[0].result.is_err());
-        assert!(results[1].result.as_ref().unwrap().refinements.is_empty());
+        assert!(results[0].issue.is_some());
+        assert!(results[1].offerings.refinements.is_empty());
         let events = agent
             .search_offerings_across_services(&FederatedSearchRequest::default())
             .await
@@ -450,6 +444,140 @@ mod tests {
         .unwrap();
         let client = DefaultServiceClientFactory.create(&service).unwrap();
         assert_eq!(client.service_origin(), "https://plants.example");
+    }
+
+    #[derive(Clone)]
+    struct FailingPages {
+        scenario: &'static str,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ServiceClientFactory for FailingPages {
+        fn create(&self, service: &DirectoryService) -> Result<ServiceClient, AgentError> {
+            ServiceClient::with_transport(&service.service_origin, Arc::new(self.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl Transport for FailingPages {
+        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+            if request.url.starts_with("https://two.example")
+                && !request.url.ends_with("/.well-known/odp")
+            {
+                return Ok(odp_response(
+                    br#"{"odp_version":"1.0","items":[{"id":"two","name":"Other"}]}"#,
+                ));
+            }
+            if request.url.ends_with("/.well-known/odp") {
+                return ServiceTransport.send(request).await;
+            }
+            self.calls.lock().unwrap().push(request.method.clone());
+            if self.scenario == "first" || request.url.ends_with("/next") {
+                match self.scenario {
+                    "invalid" => {
+                        return Ok(odp_response(
+                            br#"{"odp_version":"1.0","items":[{"id":"bad","name":"Bad"},{}]}"#,
+                        ));
+                    }
+                    "groups" => return Ok(odp_response(br#"{"odp_version":"1.0","items":[{"id":"bad","name":"Bad"}],"refinements":[{"filter_id":"available","values":[{"value":true,"count":2}]}]}"#)),
+                    "cancel" => return std::future::pending().await,
+                    _ => {
+                        return Ok(HttpResponse {
+                            status: 429,
+                            headers: BTreeMap::from([("retry-after".into(), "60".into())]),
+                            body: Vec::new(),
+                        });
+                    }
+                }
+            }
+            let items: Vec<_> = (0..10)
+                .map(|i| serde_json::json!({"id":format!("item{i}"),"name":"Plant"}))
+                .collect();
+            let mut page = serde_json::json!({"odp_version":"1.0","items":items,"next":"/next"});
+            if request.method == "POST" {
+                page["refinements"] = serde_json::json!([{"filter_id":"available","values":[{"value":true,"count":40}]}]);
+            }
+            Ok(odp_response(&serde_json::to_vec(&page).unwrap()))
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_only_validated_pages_before_a_service_issue() {
+        for search in [false, true] {
+            for scenario in ["429", "invalid", "groups", "first", "cap", "cancel"] {
+                let factory = Arc::new(FailingPages {
+                    scenario,
+                    calls: Arc::default(),
+                });
+                let directory = DirectoryClient::with_transport(
+                    Environment::Sandbox,
+                    Arc::new(DirectoryTransport),
+                );
+                let agent = Agent::with_clients(directory, factory.clone());
+                let mut request = FederatedSearchRequest {
+                    max_offerings_per_service: if scenario == "cap" { 10 } else { 11 },
+                    ..Default::default()
+                };
+                if search {
+                    request.offerings.refinements.push("available".into());
+                }
+                let mut calls = vec![if search { "POST" } else { "GET" }];
+                if !matches!(scenario, "first" | "cap") {
+                    calls.push("GET");
+                }
+                if scenario == "cancel" {
+                    assert!(
+                        futures::FutureExt::now_or_never(
+                            agent.search_offerings_by_service(&request)
+                        )
+                        .is_none()
+                    );
+                    assert_eq!(*factory.calls.lock().unwrap(), calls);
+                    assert_eq!(Arc::strong_count(&factory.calls), 1);
+                    continue;
+                }
+                let results = agent.search_offerings_by_service(&request).await.unwrap();
+                assert_eq!(*factory.calls.lock().unwrap(), calls);
+                factory.calls.lock().unwrap().clear();
+                let events = agent
+                    .search_offerings_across_services(&request)
+                    .await
+                    .unwrap();
+                assert_eq!(*factory.calls.lock().unwrap(), calls);
+                let count = if scenario == "first" { 0 } else { 10 };
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0].offerings.items.len(), count);
+                for (i, item) in results[0].offerings.items.iter().enumerate() {
+                    assert_eq!(item.id, format!("item{i}"));
+                    assert_eq!(events[i].offering.as_ref().unwrap(), item);
+                }
+                if search && count > 0 {
+                    assert_eq!(results[0].offerings.refinements[0].values[0].count, 40);
+                } else {
+                    assert!(results[0].offerings.refinements.is_empty());
+                }
+                assert_eq!(events.len(), count + 1 + usize::from(scenario != "cap"));
+                if scenario == "cap" {
+                    assert!(results[0].issue.is_none());
+                } else {
+                    assert_eq!(events[count].service.name, "One");
+                    assert!(events[count].offering.is_none());
+                    for issue in [&results[0].issue, &events[count].issue] {
+                        if matches!(scenario, "invalid" | "groups") {
+                            assert!(issue.is_some());
+                        } else {
+                            assert!(matches!(
+                                issue,
+                                Some(AgentError::Request { status: 429, .. })
+                            ));
+                        }
+                    }
+                }
+                assert!(results[1].issue.is_none());
+                assert_eq!(results[1].offerings.items[0].id, "two");
+                assert_eq!(events.last().unwrap().offering.as_ref().unwrap().id, "two");
+            }
+        }
     }
 
     /// A factory that records the URLs its clients are asked for.
