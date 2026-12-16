@@ -14,3 +14,5 @@ pub use capabilities::*;
 pub use client::*;
 pub use destinations::*;
 pub use details::*;
+
+pub use odp_directory::ReadRetryPolicy;

@@ -762,6 +762,7 @@ async fn reports_a_failed_suggestion_request() {
     let stub = Stub::new(|_| Ok(with_headers(503, b"{}".to_vec(), JSON, &[])));
     assert!(
         client(&stub)
+            .with_read_retry_policy(odp_directory::ReadRetryPolicy::disabled())
             .suggest_services(&SuggestionRequest {
                 filters: None,
                 limit: 0,

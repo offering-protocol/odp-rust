@@ -66,8 +66,9 @@ pub struct ResolvedAction {
 
 impl ServiceClient {
     pub async fn get_offering_details(&self, id: &str) -> Result<OfferingDetails, AgentError> {
-        let inspection = self.inspect().await?;
-        let mut offering = self.get_offering(id).await?;
+        let read = self.for_read();
+        let inspection = read.inspect().await?;
+        let mut offering = read.get_offering(id).await?;
         let service_openapi = inspection
             .document
             .http
@@ -76,12 +77,12 @@ impl ServiceClient {
             .map(|value| value.url.as_str())
             .unwrap_or_default();
         let (actions, mut issues) =
-            normalize_actions(&offering.actions, self.service_origin(), service_openapi);
+            normalize_actions(&offering.actions, read.service_origin(), service_openapi);
         let mut attribute_schema = None;
         if let Some(reference) = &offering.schema {
-            match resolve_https_reference(&reference.url, self.service_origin()) {
+            match resolve_https_reference(&reference.url, read.service_origin()) {
                 Ok(target) => match resolve_schema(
-                    self,
+                    &read,
                     &target,
                     CacheResource::AttributeSchema,
                     Some(&offering.attributes),
@@ -132,7 +133,8 @@ impl ServiceClient {
         offering_id: &str,
         action_id: &str,
     ) -> Result<ResolvedAction, AgentError> {
-        let details = self.get_offering_details(offering_id).await?;
+        let read = self.for_read();
+        let details = read.get_offering_details(offering_id).await?;
         let action = details
             .actions
             .into_iter()
@@ -154,9 +156,9 @@ impl ServiceClient {
                 .as_ref()
                 .and_then(|value| value.schema.as_ref())
             {
-                let target = resolve_https_reference(&reference.url, self.service_origin())?;
+                let target = resolve_https_reference(&reference.url, read.service_origin())?;
                 result.request_schema = Some(
-                    resolve_schema(self, &target, CacheResource::ActionRequestSchema, None)
+                    resolve_schema(&read, &target, CacheResource::ActionRequestSchema, None)
                         .await?
                         .0,
                 );
@@ -166,7 +168,7 @@ impl ServiceClient {
         let openapi = result.action.openapi.as_ref().ok_or_else(|| {
             AgentError::InvalidResponse("ODP Action has no usable target".to_owned())
         })?;
-        let (document, operation) = self
+        let (document, operation) = read
             .resolve_openapi(&openapi.url, &openapi.operation_id)
             .await?;
         result.openapi_document = Some(document);

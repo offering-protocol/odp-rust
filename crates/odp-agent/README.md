@@ -167,3 +167,29 @@ Collection navigation, full Offering details, and Action resolution.
 
 See the [workspace guide](../../README.md) and the
 [ODP specification](https://www.offeringprotocol.org/).
+
+## Read retries
+
+`Agent` and `ServiceClient` share a budget of three retries and 30 seconds of scheduled
+waiting per top-level read, including Directory discovery, concurrent Services, redirects,
+and continuations. Only the failed read is repeated. A 429 requires a valid `Retry-After`.
+A 503 without that header uses exponential backoff with jitter. Invalid or excessive
+delays return the HTTP failure immediately. Action invocation is outside this policy.
+
+Use `.with_read_retry_policy(ReadRetryPolicy::disabled())` to disable retries.
+`ReadRetryPolicy::default().with_max_wait(duration)` reduces the waiting budget.
+`.with_deadline(instant)` sets an absolute `std::time::Instant` deadline for dispatches,
+including the first attempt. A reused client retains that deadline. Dropping the future
+cancels pending waits. Timers require a Tokio runtime with time enabled.
+
+An Offering request with only a Collection ID and optional limit lists direct Collection
+members. Sorting, refinements and descendant search require a query or filters.
+
+Direct and federated Offering searches validate filters, sorts and refinements against
+each Service's effective capabilities before sending a search. A known contradiction
+returns `AgentError::InvalidRequest` for that Service. Unknown identifiers remain
+eligible when the Collection scope cannot be read because the Service lacks
+`get-collection`, or when the corresponding capability source is incomplete.
+Quarantined identifiers remain unavailable. Values in an `in` filter must be distinct
+under the advertised type. Decimal values compare numerically and timestamps compare
+by instant across UTC offsets.

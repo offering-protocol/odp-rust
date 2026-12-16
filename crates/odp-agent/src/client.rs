@@ -111,6 +111,7 @@ impl From<ExchangeError> for AgentError {
 
 #[derive(Clone)]
 pub struct ServiceClient {
+    reads: odp_directory::ReadBudget,
     accept_language: Option<String>,
     cache: Arc<dyn Cache>,
     cache_fallbacks: CacheFallbacks,
@@ -121,6 +122,21 @@ pub struct ServiceClient {
 }
 
 impl ServiceClient {
+    pub fn with_read_retry_policy(mut self, policy: odp_directory::ReadRetryPolicy) -> Self {
+        self.reads = odp_directory::ReadBudget::new(policy);
+        self
+    }
+    pub(crate) fn in_operation(mut self, parent: &odp_directory::ReadBudget) -> Self {
+        self.reads = parent.branch(&self.reads);
+        self
+    }
+    pub(crate) fn for_read(&self) -> Self {
+        Self {
+            reads: self.reads.scoped(),
+            ..self.clone()
+        }
+    }
+
     /// A client that reaches public destinations only (SEC-08).
     pub fn new(service_url: &str) -> Result<Self, AgentError> {
         Self::with_transport(
@@ -154,6 +170,7 @@ impl ServiceClient {
         let supporting_transport: Arc<dyn Transport> =
             Arc::new(SecureTransport::new(Arc::new(ReqwestTransport::new()?)));
         Ok(Self {
+            reads: Default::default(),
             accept_language: None,
             cache: default_cache(),
             cache_fallbacks: CacheFallbacks::default(),
@@ -249,8 +266,11 @@ impl ServiceClient {
         request: &CollectionSearchRequest,
         representation: Representation,
     ) -> Result<Page<Collection>, AgentError> {
-        let data = self
+        let read = self.for_read();
+        let inspection = read.require_operation(Operation::SearchCollections).await?;
+        let data = read
             .post_search(
+                &inspection,
                 Operation::SearchCollections,
                 serde_json::to_vec(request)
                     .map_err(|error| AgentError::InvalidRequest(error.to_string()))?,
@@ -296,11 +316,46 @@ impl ServiceClient {
         request: &OfferingSearchRequest,
         representation: Representation,
     ) -> Result<OfferingPage<Offering>, AgentError> {
-        let data = self
+        if request.query.is_empty() && request.filters.is_empty() {
+            if request.include_descendants
+                || !request.sort.is_empty()
+                || !request.refinements.is_empty()
+            {
+                return Err(AgentError::InvalidRequest(
+                    "Search modifiers require a query or filters".into(),
+                ));
+            }
+            return if request.collection_id.is_empty() {
+                self.list_offerings(representation, request.limit).await
+            } else {
+                self.list_collection_offerings(
+                    &request.collection_id,
+                    representation,
+                    request.limit,
+                )
+                .await
+            };
+        }
+        let mut normalized;
+        let request = if request.odp_version.is_empty() {
+            normalized = request.clone();
+            normalized.odp_version = odp_core::VERSION.into();
+            &normalized
+        } else {
+            request
+        };
+        let body =
+            serde_json::to_vec(request).map_err(|e| AgentError::InvalidRequest(e.to_string()))?;
+        let parsed = odp_core::parse_offering_search_request(&body)
+            .map_err(|e| AgentError::InvalidRequest(e.to_string()))?;
+        let read = self.for_read();
+        let inspection = read.require_operation(Operation::SearchOfferings).await?;
+        read.validate_selection(&inspection, &parsed).await?;
+        let data = read
             .post_search(
+                &inspection,
                 Operation::SearchOfferings,
-                serde_json::to_vec(request)
-                    .map_err(|error| AgentError::InvalidRequest(error.to_string()))?,
+                body,
                 representation,
             )
             .await?;
@@ -364,8 +419,9 @@ impl ServiceClient {
         limit: usize,
         options: TraversalOptions,
     ) -> Result<Vec<Collection>, AgentError> {
-        let mut page = self.list_collections(representation, limit).await?;
-        self.collect_collections(&mut page, options, self.cache_fallbacks.collection)
+        let read = self.for_read();
+        let mut page = read.list_collections(representation, limit).await?;
+        read.collect_collections(&mut page, options, read.cache_fallbacks.collection)
             .await
     }
 
@@ -441,14 +497,22 @@ impl ServiceClient {
         result: &mut OfferingSearchResult,
         federated: bool,
     ) -> Result<(), AgentError> {
+        let read = self.for_read();
         let (mut page, fallback) = if let Some(request) = search {
-            let mut page = self.search_offerings(request, representation).await?;
+            let mut page = read.search_offerings(request, representation).await?;
             result.refinements = std::mem::take(&mut page.refinements);
-            (page, self.cache_fallbacks.search)
+            (
+                page,
+                if request.query.is_empty() && request.filters.is_empty() {
+                    read.cache_fallbacks.offering
+                } else {
+                    read.cache_fallbacks.search
+                },
+            )
         } else {
             (
-                self.list_offerings(representation, limit).await?,
-                self.cache_fallbacks.offering,
+                read.list_offerings(representation, limit).await?,
+                read.cache_fallbacks.offering,
             )
         };
         let (maximum_items, maximum_pages) = traversal_bounds(options)?;
@@ -462,7 +526,7 @@ impl ServiceClient {
                 return Ok(());
             }
             if page_number + 1 < maximum_pages {
-                page = self.continue_offerings_with(&page.next, fallback).await?;
+                page = read.continue_offerings_with(&page.next, fallback).await?;
                 if federated && !page.refinements.is_empty() {
                     return Err(AgentError::InvalidResponse(
                         "Offering continuation must omit refinements".into(),
@@ -508,11 +572,12 @@ impl ServiceClient {
         representation: Representation,
         limit: usize,
     ) -> Result<Vec<u8>, AgentError> {
-        let inspection = self.require_operation(operation).await?;
+        let read = self.for_read();
+        let inspection = read.require_operation(operation).await?;
         let mut target = build_operation_url(
             &inspection.document.http.endpoint_base,
             operation,
-            &self.service_origin,
+            &read.service_origin,
             id,
         )
         .map_err(|error| AgentError::InvalidRequest(error.to_string()))?;
@@ -526,15 +591,15 @@ impl ServiceClient {
         }
         let (resource, fallback) = match operation {
             Operation::GetCollection => {
-                (CacheResource::Collection, self.cache_fallbacks.collection)
+                (CacheResource::Collection, read.cache_fallbacks.collection)
             }
             Operation::ListCollections => (
                 CacheResource::CollectionList,
-                self.cache_fallbacks.collection,
+                read.cache_fallbacks.collection,
             ),
-            Operation::GetOffering => (CacheResource::Offering, self.cache_fallbacks.offering),
+            Operation::GetOffering => (CacheResource::Offering, read.cache_fallbacks.offering),
             Operation::ListOfferings | Operation::ListCollectionOfferings => {
-                (CacheResource::OfferingList, self.cache_fallbacks.offering)
+                (CacheResource::OfferingList, read.cache_fallbacks.offering)
             }
             _ => {
                 return Err(AgentError::InvalidRequest(
@@ -543,7 +608,7 @@ impl ServiceClient {
             }
         };
         let validator = response_validator(operation);
-        Ok(self
+        Ok(read
             .request_cached(
                 "GET",
                 target,
@@ -568,11 +633,11 @@ impl ServiceClient {
 
     async fn post_search(
         &self,
+        inspection: &Inspection,
         operation: Operation,
         body: Vec<u8>,
         representation: Representation,
     ) -> Result<Vec<u8>, AgentError> {
-        let inspection = self.require_operation(operation).await?;
         let mut target = build_operation_url(
             &inspection.document.http.endpoint_base,
             operation,
@@ -732,6 +797,7 @@ impl ServiceClient {
         redirect_origin: &str,
         maximum_bytes: usize,
     ) -> Result<RawResponse, AgentError> {
+        let budget = self.reads.scoped();
         let mut redirect = 0_usize;
         loop {
             let mut headers = BTreeMap::from([("accept".to_owned(), MEDIA_TYPE.to_owned())]);
@@ -742,17 +808,17 @@ impl ServiceClient {
                 headers.insert("content-type".to_owned(), MEDIA_TYPE.to_owned());
             }
             chain.prepare(method, &target, &mut headers);
-            let response = self
-                .transport
-                .send_limited_classified(
-                    HttpRequest {
-                        body: body.clone(),
-                        headers,
-                        method: method.to_owned(),
-                        url: target.to_string(),
-                    },
-                    maximum_bytes,
-                )
+            let request = HttpRequest {
+                body: body.clone(),
+                headers,
+                method: method.to_owned(),
+                url: target.to_string(),
+            };
+            let response = budget
+                .send(|| {
+                    self.transport
+                        .send_limited_classified(request.clone(), maximum_bytes)
+                })
                 .await?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 if redirect == MAX_REDIRECTS {
@@ -884,6 +950,7 @@ impl ServiceClient {
         maximum_bytes: usize,
         fallback: Duration,
     ) -> Result<SupportingDocument, AgentError> {
+        let budget = self.reads.scoped();
         let mut current =
             Url::parse(target).map_err(|error| AgentError::InvalidRequest(error.to_string()))?;
         if current.scheme() != "https"
@@ -918,17 +985,17 @@ impl ServiceClient {
         loop {
             let mut headers = BTreeMap::from([("accept".to_owned(), accept.to_owned())]);
             chain.prepare("GET", &current, &mut headers);
-            let response = self
-                .supporting_transport
-                .send_limited_classified(
-                    HttpRequest {
-                        body: Vec::new(),
-                        headers,
-                        method: "GET".to_owned(),
-                        url: current.to_string(),
-                    },
-                    maximum_bytes,
-                )
+            let request = HttpRequest {
+                body: Vec::new(),
+                headers,
+                method: "GET".to_owned(),
+                url: current.to_string(),
+            };
+            let response = budget
+                .send(|| {
+                    self.supporting_transport
+                        .send_limited_classified(request.clone(), maximum_bytes)
+                })
                 .await?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 if redirects == MAX_REDIRECTS {

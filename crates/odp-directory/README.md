@@ -217,3 +217,16 @@ See the [canonical Directory example](../../examples/README.md#canonical-directo
   `continue_search_services` with an explicit application limit.
 - Service-only `suggest` calls become `suggest_services`.
 - `search`, `continue_search`, and `suggest` select mixed discovery.
+
+## Read retries
+
+`DirectoryClient` retries 429 and 503 reads at most three times with at most 30 seconds
+of scheduled waiting across a complete operation, including redirects and pagination.
+A missing delay on 503 uses exponential backoff with jitter. A missing delay on 429,
+a malformed delay or a delay beyond the remaining budget returns the HTTP failure.
+Raw transport calls make one attempt.
+
+Use `.with_read_retry_policy(ReadRetryPolicy::disabled())` to disable retries.
+Use `ReadRetryPolicy::default().with_max_wait(duration).with_deadline(instant)` to
+shorten the budget and set an absolute dispatch deadline. The deadline applies to
+every use of the configured client. Timers require Tokio with time enabled.

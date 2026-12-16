@@ -353,7 +353,11 @@ async fn repeats_nothing_of_a_body_that_is_not_problem_details() {
         (&b""[..], ""),
     ] {
         let stub = Stub::new(move |_| Ok(response(503, body, content_type)));
-        let error = client(&stub).inspect().await.unwrap_err();
+        let error = client(&stub)
+            .with_read_retry_policy(odp_agent::ReadRetryPolicy::disabled())
+            .inspect()
+            .await
+            .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("503"), "{message}");
         assert!(!message.contains("secret"), "{message}");
@@ -547,14 +551,14 @@ fn incomplete_response(status: u16, streamed: bool, interrupted: bool) -> Arc<wi
                 "Content-Length: 32\r\n\r\n"
             };
             format!(
-                "HTTP/1.1 {status} Reply\r\nRetry-After: 30\r\nConnection: close\r\n{framing}sensitive"
+                "HTTP/1.1 {status} Reply\r\nRetry-After: 60\r\nConnection: close\r\n{framing}sensitive"
             )
         });
     }
     wire::Wire::new(move |_| {
         wire::response(
             status,
-            "Retry-After: 30\r\n",
+            "Retry-After: 60\r\n",
             &"sensitive".repeat(1821),
             streamed,
         )
@@ -583,7 +587,7 @@ async fn directory_search_preserves_incomplete_error_status() {
             };
             assert_eq!(actual, status);
             assert!(!message.contains("sensitive"));
-            assert_eq!(headers["retry-after"], "30");
+            assert_eq!(headers["retry-after"], "60");
             assert_eq!(server.requests().len(), 1);
         }
     }
@@ -908,7 +912,42 @@ async fn secure_directory_reads_retain_interrupted_http_errors() {
         let error = local.send_directory(target).await.unwrap_err();
         assert_eq!(server.requests().len(), 1);
         assert!(
-            matches!(DirectoryError::from(error), DirectoryError::Request {status:429, headers, ..} if headers["retry-after"]=="30")
+            matches!(DirectoryError::from(error), DirectoryError::Request {status:429, headers, ..} if headers["retry-after"]=="60")
         );
     }
+}
+
+#[tokio::test]
+async fn retries_only_the_current_read_across_inspection_redirect_and_pagination() {
+    let transient = with_headers(503, b"", PROBLEM_JSON, &[("retry-after", "0")]);
+    let stub = scripted(vec![
+        transient.clone(),
+        response(200, SERVICE_DOCUMENT, ODP_JSON),
+        transient.clone(),
+        with_headers(307, b"", ODP_JSON, &[("location", "/redirected")]),
+        transient.clone(),
+        response(
+            200,
+            br#"{"odp_version":"1.0","items":[{"id":"p","name":"P"}],"next":"/more"}"#,
+            ODP_JSON,
+        ),
+        transient,
+        response(200, OFFERING_PAGE, ODP_JSON),
+    ]);
+    let result = client(&stub)
+        .search_all_offerings(&search("plants"), Representation::Terse, Default::default())
+        .await;
+    assert!(matches!(
+        result,
+        Err(AgentError::Request { status: 503, .. })
+    ));
+    let calls = stub.requests();
+    assert_eq!(calls.len(), 7);
+    for i in [0, 2, 4] {
+        assert_eq!(calls[i], calls[i + 1]);
+    }
+    assert_eq!(calls[2].method, "POST");
+    assert!(calls[4].url.ends_with("/redirected"));
+    assert_eq!(calls[6].method, "GET");
+    assert!(calls[6].url.ends_with("/more"));
 }

@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use odp_core::{
-    Collection, FilterDefinition, Operation, SearchCapabilities, SortDefinition,
-    normalize_agent_response, parse_filter_definition_page, parse_sort_definition_page,
+    Collection, FilterDefinition, FilterOperator, FilterType, OfferingSearchRequest, Operation,
+    SearchCapabilities, SortDefinition, normalize_agent_response, parse_filter_definition_page,
+    parse_sort_definition_page,
 };
 use url::Url;
 
-use crate::{AgentError, CacheResource, ServiceClient};
+use crate::{AgentError, CacheResource, Inspection, ServiceClient};
 
 const MAXIMUM_CAPABILITY_PAGES: usize = 16;
 const MAXIMUM_FILTERS: usize = 1_024;
@@ -44,32 +45,58 @@ pub struct SearchCapabilityCatalog {
     pub sorts: BTreeMap<String, ResolvedSortDefinition>,
 }
 
+#[derive(Default)]
+struct SourceState {
+    unresolved: bool,
+    quarantined: BTreeSet<String>,
+}
+
+impl SourceState {
+    fn may_resolve(&self, id: &str, missing_collection: bool) -> bool {
+        (self.unresolved || missing_collection) && !self.quarantined.contains(id)
+    }
+}
+
+#[derive(Default)]
+struct Resolution {
+    catalog: SearchCapabilityCatalog,
+    filters: SourceState,
+    sorts: SourceState,
+}
+
 impl ServiceClient {
     pub async fn get_collection_search_capabilities(
         &self,
         id: &str,
     ) -> Result<SearchCapabilityCatalog, AgentError> {
-        let collection = self.get_collection(id).await?;
-        self.resolve_search_capabilities(Some(&collection)).await
+        let read = self.for_read();
+        let collection = read.get_collection(id).await?;
+        read.resolve_search_capabilities(&read.inspect().await?, Some(&collection))
+            .await
+            .map(|result| result.catalog)
     }
 
     pub async fn get_offering_search_capabilities(
         &self,
         collection_id: Option<&str>,
     ) -> Result<SearchCapabilityCatalog, AgentError> {
+        let read = self.for_read();
         let collection = match collection_id {
-            Some(id) => Some(self.get_collection(id).await?),
+            Some(id) => Some(read.get_collection(id).await?),
             None => None,
         };
-        self.resolve_search_capabilities(collection.as_ref()).await
+        read.resolve_search_capabilities(&read.inspect().await?, collection.as_ref())
+            .await
+            .map(|result| result.catalog)
     }
 
     async fn resolve_search_capabilities(
         &self,
+        inspection: &Inspection,
         collection: Option<&Collection>,
-    ) -> Result<SearchCapabilityCatalog, AgentError> {
-        let inspection = self.inspect().await?;
-        let mut result = SearchCapabilityCatalog::default();
+    ) -> Result<Resolution, AgentError> {
+        let mut resolution = Resolution::default();
+        let result = &mut resolution.catalog;
         let supports_search = inspection
             .document
             .operations
@@ -86,7 +113,7 @@ impl ServiceClient {
                     scope: CapabilityScope::Collection,
                 });
             }
-            return Ok(result);
+            return Ok(resolution);
         }
         let mut sorts = BTreeMap::new();
         let mut sort_scopes = BTreeMap::new();
@@ -104,9 +131,11 @@ impl ServiceClient {
             let Some(capabilities) = capabilities else {
                 continue;
             };
-            self.add_filters(&mut result, scope, capabilities).await;
+            self.add_filters(result, &mut resolution.filters, scope, capabilities)
+                .await;
             self.add_sorts(
-                &mut result,
+                result,
+                &mut resolution.sorts,
                 &mut sorts,
                 &mut sort_scopes,
                 scope,
@@ -121,6 +150,7 @@ impl ServiceClient {
                 .filter_map(|key| result.filters.get(&key.filter_id).cloned())
                 .collect::<Vec<_>>();
             if filters.len() != definition.keys.len() {
+                resolution.sorts.quarantined.insert(id.clone());
                 result.issues.push(CapabilityIssue {
                     kind: CapabilityKind::Sorts,
                     message: format!("Sort {id} references an unavailable filter"),
@@ -136,12 +166,13 @@ impl ServiceClient {
                 },
             );
         }
-        Ok(result)
+        Ok(resolution)
     }
 
     async fn add_filters(
         &self,
         result: &mut SearchCapabilityCatalog,
+        state: &mut SourceState,
         scope: CapabilityScope,
         capabilities: &SearchCapabilities,
     ) {
@@ -152,6 +183,7 @@ impl ServiceClient {
             match self.load_filter_pages(&link.href).await {
                 Ok(values) => values,
                 Err(error) => {
+                    state.unresolved = true;
                     result.issues.push(CapabilityIssue {
                         kind: CapabilityKind::Filters,
                         message: error.to_string(),
@@ -167,6 +199,7 @@ impl ServiceClient {
             values.iter().map(|value| value.id.as_str()),
             &result.filters,
         );
+        state.quarantined.extend(duplicates.iter().cloned());
         for duplicate in &duplicates {
             result.filters.remove(duplicate);
         }
@@ -198,6 +231,7 @@ impl ServiceClient {
     async fn add_sorts(
         &self,
         result: &mut SearchCapabilityCatalog,
+        state: &mut SourceState,
         target: &mut BTreeMap<String, SortDefinition>,
         scopes: &mut BTreeMap<String, CapabilityScope>,
         scope: CapabilityScope,
@@ -210,6 +244,7 @@ impl ServiceClient {
             match self.load_sort_pages(&link.href).await {
                 Ok(values) => values,
                 Err(error) => {
+                    state.unresolved = true;
                     result.issues.push(CapabilityIssue {
                         kind: CapabilityKind::Sorts,
                         message: error.to_string(),
@@ -222,6 +257,7 @@ impl ServiceClient {
             source.inline.clone()
         };
         let duplicates = duplicate_ids(values.iter().map(|value| value.id.as_str()), target);
+        state.quarantined.extend(duplicates.iter().cloned());
         for duplicate in &duplicates {
             target.remove(duplicate);
             scopes.remove(duplicate);
@@ -378,6 +414,155 @@ fn validate_filter_page(data: &[u8]) -> Result<(), AgentError> {
 fn validate_sort_page(data: &[u8]) -> Result<(), AgentError> {
     parse_sort_definition_page(&normalize_agent_response(data, "sort-page")?)?;
     Ok(())
+}
+
+impl ServiceClient {
+    pub(crate) async fn validate_selection(
+        &self,
+        inspection: &Inspection,
+        request: &OfferingSearchRequest,
+    ) -> Result<(), AgentError> {
+        if request.filters.is_empty() && request.refinements.is_empty() && request.sort.is_empty() {
+            return Ok(());
+        }
+        let scoped = !request.collection_id.is_empty();
+        let collection = if scoped
+            && inspection
+                .document
+                .operations
+                .iter()
+                .any(|op| op.name == Operation::GetCollection)
+        {
+            Some(self.get_collection(&request.collection_id).await?)
+        } else {
+            None
+        };
+        let Resolution {
+            catalog,
+            filters,
+            sorts,
+        } = self
+            .resolve_search_capabilities(inspection, collection.as_ref())
+            .await?;
+        let missing_collection = scoped && collection.is_none();
+        for filter in &request.filters {
+            let definition = catalog.filters.get(&filter.id);
+            if let Some(definition) = definition {
+                if !definition.operators.contains(&filter.operator) {
+                    return Err(AgentError::InvalidRequest(format!(
+                        "Unsupported operator for filter {}",
+                        filter.id
+                    )));
+                }
+            } else if !filters.may_resolve(&filter.id, missing_collection) {
+                return Err(AgentError::InvalidRequest(format!(
+                    "Unknown filter {}",
+                    filter.id
+                )));
+            }
+            let scalar = |v: &serde_json::Value| {
+                !v.is_array() && definition.is_none_or(|d| accepts(d.filter_type, v))
+            };
+            let valid = match filter.operator {
+                FilterOperator::Exists => filter.value.is_boolean(),
+                FilterOperator::In => filter.value.as_array().is_some_and(|values| {
+                    values.iter().all(scalar)
+                        && definition.is_none_or(|d| distinct_values(d.filter_type, values))
+                }),
+                _ => scalar(&filter.value),
+            };
+            if !valid {
+                return Err(AgentError::InvalidRequest(format!(
+                    "Invalid value for filter {}",
+                    filter.id
+                )));
+            }
+        }
+        if !request.sort.is_empty()
+            && !catalog.sorts.contains_key(&request.sort)
+            && !sorts.may_resolve(&request.sort, missing_collection)
+        {
+            return Err(AgentError::InvalidRequest(format!(
+                "Unknown sort {}",
+                request.sort
+            )));
+        }
+        for id in &request.refinements {
+            if !catalog.filters.get(id).map_or_else(
+                || filters.may_resolve(id, missing_collection),
+                |f| f.refinable,
+            ) {
+                return Err(AgentError::InvalidRequest(format!(
+                    "Unsupported refinement {id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+// JSON Schema checks uniqueItems before catalog resolution. Decimal strings
+// and timestamps also have type-specific equality (ODP Filter Value Model).
+fn distinct_values(kind: FilterType, values: &[serde_json::Value]) -> bool {
+    match kind {
+        FilterType::Decimal => {
+            let mut seen = BTreeSet::new();
+            values.iter().all(|v| {
+                v.as_str().is_some_and(|s| {
+                    let key = if s.contains('.') {
+                        s.trim_end_matches('0').trim_end_matches('.')
+                    } else {
+                        s
+                    };
+                    seen.insert(if key == "-0" { "0" } else { key })
+                })
+            })
+        }
+        FilterType::DateTime => {
+            let mut seen = BTreeSet::new();
+            values.iter().all(|v| {
+                v.as_str().is_some_and(|s| {
+                    // Preserve digits beyond Chrono's nanosecond precision.
+                    let fraction = s.split_once('.').map_or("", |(_, rest)| {
+                        rest.split(['Z', 'z', '+', '-'])
+                            .next()
+                            .unwrap_or_default()
+                            .trim_end_matches('0')
+                    });
+                    chrono::DateTime::parse_from_rfc3339(s)
+                        .is_ok_and(|instant| seen.insert((instant, fraction)))
+                })
+            })
+        }
+        _ => true,
+    }
+}
+
+fn accepts(kind: FilterType, value: &serde_json::Value) -> bool {
+    use std::sync::LazyLock;
+    fn format_validator(format: &str) -> jsonschema::Validator {
+        jsonschema::options()
+            .should_validate_formats(true)
+            .build(&serde_json::json!({"type":"string","format":format}))
+            .expect("static filter format schema")
+    }
+    static DATE: LazyLock<jsonschema::Validator> = LazyLock::new(|| format_validator("date"));
+    static DATE_TIME: LazyLock<jsonschema::Validator> =
+        LazyLock::new(|| format_validator("date-time"));
+    match kind {
+        FilterType::Boolean => value.is_boolean(),
+        FilterType::Integer => value.is_i64() || value.is_u64(),
+        FilterType::Number => value.is_number(),
+        FilterType::String => value.is_string(),
+        FilterType::Date => DATE.is_valid(value),
+        FilterType::DateTime => DATE_TIME.is_valid(value),
+        FilterType::Decimal => value.as_str().is_some_and(|s| {
+            let s = s.strip_prefix('-').unwrap_or(s);
+            let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+            let (whole, fraction) = s.split_once('.').map_or((s, true), |(a, b)| (a, digits(b)));
+            fraction && digits(whole) && (whole == "0" || !whole.starts_with('0'))
+        }),
+    }
 }
 
 #[cfg(test)]

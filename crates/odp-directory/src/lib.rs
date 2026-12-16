@@ -9,3 +9,6 @@ mod transport;
 pub use client::*;
 pub use models::*;
 pub use transport::*;
+
+mod retry;
+pub use retry::{ReadBudget, ReadRetryPolicy};

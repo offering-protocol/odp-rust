@@ -204,6 +204,7 @@ async fn reports_a_linked_filter_source_the_service_cannot_serve() {
     });
 
     let catalog = client(&stub)
+        .with_read_retry_policy(odp_directory::ReadRetryPolicy::disabled())
         .get_offering_search_capabilities(None)
         .await
         .unwrap();
@@ -355,4 +356,272 @@ async fn reads_a_linked_sort_source_of_exactly_sixteen_pages() {
         .unwrap();
     assert_eq!(catalog.sorts.len(), 16);
     assert!(catalog.issues.is_empty(), "{:?}", catalog.issues);
+}
+
+mod selection {
+    use super::*;
+    use odp_agent::AgentError;
+    use odp_core::{OfferingSearchRequest, Representation};
+    use serde_json::{Value, json};
+
+    fn selection(mut fields: Value) -> OfferingSearchRequest {
+        fields["odp_version"] = json!("1.0");
+        fields["query"] = json!("plants");
+        serde_json::from_value(fields).unwrap()
+    }
+
+    async fn check(stub: &Arc<Stub>, fields: Value, allowed: bool) {
+        let request = selection(fields);
+        let result = client(stub)
+            .search_offerings(&request, Representation::Terse)
+            .await;
+        if allowed {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(AgentError::InvalidRequest(_))),
+                "{result:?}"
+            );
+        }
+        let searches: Vec<_> = stub
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST")
+            .collect();
+        assert_eq!(searches.len(), usize::from(allowed));
+        if let Some(search) = searches.first() {
+            assert!(search.url.contains("/offerings/search"));
+            assert_eq!(
+                serde_json::from_slice::<OfferingSearchRequest>(&search.body).unwrap(),
+                request
+            );
+        }
+    }
+    fn catalog() -> Value {
+        json!({"filters":{"inline":[
+            {"id":"kind","type":"string","operators":["eq","in","exists"],"title":"Kind","description":"Kind","refinable":true},
+            {"id":"colour","type":"string","operators":["eq"],"title":"Colour","description":"Colour"}
+        ]},"sorts":{"inline":[serde_json::from_str::<Value>(&sort("by-kind","kind")).unwrap()]}})
+    }
+
+    #[tokio::test]
+    async fn validates_before_dispatch_and_preserves_valid_scope() {
+        for (fields, allowed) in [
+            (
+                json!({"filters":[{"id":"kind","operator":"eq","value":"red"}],"sort":"by-kind","refinements":["kind"]}),
+                true,
+            ),
+            (
+                json!({"filters":[{"id":"kind","operator":"in","value":["red","blue"]}]}),
+                true,
+            ),
+            (
+                json!({"filters":[{"id":"kind","operator":"exists","value":false}]}),
+                true,
+            ),
+            (
+                json!({"filters":[{"id":"kind","operator":"eq","value":12}]}),
+                false,
+            ),
+            (
+                json!({"filters":[{"id":"kind","operator":"in","value":["red",12]}]}),
+                false,
+            ),
+            (
+                json!({"filters":[{"id":"kind","operator":"in","value":"red"}]}),
+                false,
+            ),
+            (
+                json!({"filters":[{"id":"kind","operator":"exists","value":"true"}]}),
+                false,
+            ),
+            (
+                json!({"filters":[{"id":"colour","operator":"in","value":["red"]}]}),
+                false,
+            ),
+            (
+                json!({"filters":[{"id":"missing","operator":"eq","value":"red"}]}),
+                false,
+            ),
+            (json!({"sort":"absent"}), false),
+            (json!({"refinements":["absent"]}), false),
+            (json!({"refinements":["colour"]}), false),
+        ] {
+            let stub = serving(document(&catalog().to_string()), vec![]);
+            check(&stub, fields, allowed).await;
+            assert_eq!(stub.count(), 1 + usize::from(allowed));
+        }
+        let collection = json!({"id":"plants","name":"Plants","odp_version":"1.0","search_capabilities":{"filters":{"inline":[serde_json::from_str::<Value>(&filter("local")).unwrap()]}}});
+        let stub = serving(
+            document(&catalog().to_string()),
+            vec![("/collections/plants", collection.to_string())],
+        );
+        check(&stub,json!({"collection_id":"plants","include_descendants":true,"filters":[{"id":"local","operator":"eq","value":"plant"}],"sort":"by-kind"}),true).await;
+        assert_eq!(stub.catalog_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unavailable_collection_allows_unknowns_but_preserves_known_constraints() {
+        let doc = document(&catalog().to_string()).replace(
+            r#"{"authentication":"not-required","name":"get-collection"},"#,
+            "",
+        );
+        for (fields, allowed) in [
+            (
+                json!({"collection_id":"plants","filters":[{"id":"missing","operator":"eq","value":"plant"}],"sort":"local","refinements":["missing"]}),
+                true,
+            ),
+            (
+                json!({"collection_id":"plants","filters":[{"id":"kind","operator":"eq","value":12}]}),
+                false,
+            ),
+            (
+                json!({"collection_id":"plants","refinements":["colour"]}),
+                false,
+            ),
+        ] {
+            let stub = serving(doc.clone(), vec![]);
+            check(&stub, fields, allowed).await;
+            assert_eq!(stub.count(), 1 + usize::from(allowed));
+        }
+    }
+
+    async fn check_set(kind: &str, values: Value, allowed: bool) {
+        let capabilities = json!({"filters":{"inline":[{"id":"kind","title":"Kind","description":"Kind","type":kind,"operators":["in"]}]}});
+        let stub = serving(document(&capabilities.to_string()), vec![]);
+        check(
+            &stub,
+            json!({"filters":[{"id":"kind","operator":"in","value":values}]}),
+            allowed,
+        )
+        .await;
+        assert_eq!(stub.count(), 1 + usize::from(allowed));
+    }
+
+    #[tokio::test]
+    async fn decimal_sets_use_numeric_equality() {
+        check_set("decimal", json!(["1.0", "1.00"]), false).await;
+        check_set("decimal", json!(["-0.00", "0"]), false).await;
+        check_set("decimal", json!(["10", "1"]), true).await;
+        check_set(
+            "decimal",
+            json!(["1.00000000000000001", "1.00000000000000002"]),
+            true,
+        )
+        .await;
+        check_set("string", json!(["1.0", "1.00"]), true).await;
+    }
+
+    #[tokio::test]
+    async fn timestamp_sets_compare_instants() {
+        check_set(
+            "date-time",
+            json!(["2024-03-01T00:30:00Z", "2024-02-29T19:30:00-05:00"]),
+            false,
+        )
+        .await;
+        check_set(
+            "date-time",
+            json!(["2024-03-01T00:30:00.1Z", "2024-03-01T01:30:00.100+01:00"]),
+            false,
+        )
+        .await;
+        check_set(
+            "date-time",
+            json!([
+                "2024-03-01T00:30:00.0000000001Z",
+                "2024-03-01T00:30:00.0000000002Z"
+            ]),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn partial_catalogs_only_defer_unknowns_of_the_affected_kind() {
+        for (kind, fields, allowed) in [
+            ("sorts", json!({"sort":"absent"}), true),
+            (
+                "sorts",
+                json!({"filters":[{"id":"kind","operator":"eq","value":12}]}),
+                false,
+            ),
+            ("sorts", json!({"refinements":["missing"]}), false),
+            ("filters", json!({"refinements":["missing"]}), true),
+            ("filters", json!({"sort":"by-kind"}), false),
+            ("filters", json!({"sort":"missing"}), false),
+            (
+                "filters",
+                json!({"collection_id":"plants","sort":"by-kind"}),
+                false,
+            ),
+            (
+                "filters",
+                json!({"collection_id":"plants","sort":"local"}),
+                true,
+            ),
+            (
+                "filters",
+                json!({"filters":[{"id":"kind","operator":"eq","value":"red"}]}),
+                true,
+            ),
+        ] {
+            let mut capabilities = catalog();
+            capabilities[kind] = json!({"linked":{"href":"/odp/source"}});
+            let doc = document(&capabilities.to_string()).replace(
+                r#"{"authentication":"not-required","name":"get-collection"},"#,
+                "",
+            );
+            let stub = Stub::new(move |r| {
+                Ok(if r.url.ends_with("/odp/source") {
+                    support::with_headers(503, b"", support::PROBLEM_JSON, &[("retry-after", "60")])
+                } else if r.url.ends_with("/.well-known/odp") {
+                    response(200, doc.as_bytes(), ODP_JSON)
+                } else {
+                    response(200, OFFERING_PAGE, ODP_JSON)
+                })
+            });
+            check(&stub, fields, allowed).await;
+            assert_eq!(
+                stub.requests()
+                    .iter()
+                    .filter(|r| r.url.ends_with("/odp/source"))
+                    .count(),
+                1
+            );
+            assert_eq!(stub.count(), 2 + usize::from(allowed));
+        }
+    }
+}
+
+#[tokio::test]
+async fn validates_advertised_scalar_types_before_search() {
+    for (kind, valid, invalid) in [
+        ("integer", "12", "12.5"),
+        ("number", "12.5", r#""12.5""#),
+        ("decimal", r#""-12.50""#, r#""01.2""#),
+        ("boolean", "false", r#""false""#),
+        ("date", r#""2024-02-29""#, r#""2023-02-29""#),
+        (
+            "date-time",
+            r#""2024-02-29T12:00:00Z""#,
+            r#""2024-02-29T12:00:00""#,
+        ),
+    ] {
+        let definition = filter("kind").replace(r#""string""#, &format!(r#""{kind}""#));
+        let doc = document(&format!(r#"{{"filters":{{"inline":[{definition}]}}}}"#));
+        let stub = serving(doc, vec![]);
+        let service = client(&stub);
+        for (value, allowed) in [(invalid, false), (valid, true)] {
+            let body = format!(
+                r#"{{"odp_version":"1.0","filters":[{{"id":"kind","operator":"eq","value":{value}}}]}}"#
+            );
+            let request = serde_json::from_str(&body).unwrap();
+            let result = service
+                .search_offerings(&request, odp_core::Representation::Terse)
+                .await;
+            assert_eq!(result.is_ok(), allowed, "{kind} {value} {result:?}");
+            assert_eq!(stub.catalog_requests().len(), usize::from(allowed));
+        }
+    }
 }

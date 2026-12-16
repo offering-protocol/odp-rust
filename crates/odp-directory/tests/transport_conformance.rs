@@ -199,6 +199,7 @@ async fn describes_a_failure_from_its_problem_details() {
         ))
     });
     let error = client(&stub)
+        .with_read_retry_policy(odp_directory::ReadRetryPolicy::disabled())
         .search_services(&SearchRequest::default())
         .await
         .unwrap_err();
@@ -244,6 +245,7 @@ async fn repeats_nothing_of_a_failure_it_cannot_read() {
     ] {
         let stub = Stub::new(move |_| Ok(typed(503, body.clone().into_bytes(), content_type)));
         let error = client(&stub)
+            .with_read_retry_policy(odp_directory::ReadRetryPolicy::disabled())
             .search_services(&SearchRequest::default())
             .await
             .unwrap_err()

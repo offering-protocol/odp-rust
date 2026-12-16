@@ -70,13 +70,31 @@ impl From<ExchangeError> for DirectoryError {
 
 #[derive(Clone)]
 pub struct DirectoryClient {
+    reads: crate::ReadBudget,
     environment: Environment,
     transport: Arc<dyn Transport>,
 }
 
 impl DirectoryClient {
+    pub fn with_read_retry_policy(mut self, policy: crate::ReadRetryPolicy) -> Self {
+        self.reads = crate::ReadBudget::new(policy);
+        self
+    }
+    #[doc(hidden)]
+    pub fn for_read(&self) -> (Self, crate::ReadBudget) {
+        let budget = self.reads.scoped();
+        (
+            Self {
+                reads: budget.clone(),
+                ..self.clone()
+            },
+            budget,
+        )
+    }
+
     pub fn new(environment: Environment) -> Result<Self, DirectoryError> {
         Ok(Self {
+            reads: Default::default(),
             environment,
             transport: default_transport()?,
         })
@@ -84,6 +102,7 @@ impl DirectoryClient {
 
     pub fn with_transport(environment: Environment, transport: Arc<dyn Transport>) -> Self {
         Self {
+            reads: Default::default(),
             environment,
             transport,
         }
@@ -176,13 +195,14 @@ impl DirectoryClient {
         options: IterationOptions,
         maximum_items: usize,
     ) -> Result<(Vec<SearchPage>, usize), DirectoryError> {
+        let (read, _) = self.for_read();
         let maximum_pages = bounded(options.max_pages, MAXIMUM_PAGES, "max_pages")?;
         // Validated here as well, so `search_pages` refuses the same requests `search_services` does.
         bounded(options.max_items, MAXIMUM_TRAVERSAL, "max_items")?;
         let mut pages = Vec::new();
         let mut visited = BTreeSet::new();
         let mut items = 0_usize;
-        let mut page = self.search_services(request).await?;
+        let mut page = read.search_services(request).await?;
         loop {
             items += page.items.len();
             let next = page.next.clone();
@@ -190,13 +210,13 @@ impl DirectoryClient {
             if next.is_empty() || pages.len() >= maximum_pages || items >= maximum_items {
                 return Ok((pages, items));
             }
-            let target = self.continuation_url(&next)?;
+            let target = read.continuation_url(&next)?;
             if !visited.insert(target.to_string()) {
                 return Err(DirectoryError::InvalidResponse(
                     "Directory pagination loop detected".to_owned(),
                 ));
             }
-            page = self
+            page = read
                 .request_page("GET", target.as_str(), Vec::new())
                 .await?;
         }
@@ -319,6 +339,7 @@ impl DirectoryClient {
         mut target: Url,
         mut body: Vec<u8>,
     ) -> Result<HttpResponse, DirectoryError> {
+        let budget = self.reads.scoped();
         let mut redirects = 0_usize;
         loop {
             let mut headers =
@@ -326,14 +347,14 @@ impl DirectoryClient {
             if !body.is_empty() {
                 headers.insert("content-type".to_owned(), "application/json".to_owned());
             }
-            let response = self
-                .transport
-                .send_directory(HttpRequest {
-                    body: body.clone(),
-                    headers,
-                    method: method.to_owned(),
-                    url: target.to_string(),
-                })
+            let request = HttpRequest {
+                body: body.clone(),
+                headers,
+                method: method.to_owned(),
+                url: target.to_string(),
+            };
+            let response = budget
+                .send(|| self.transport.send_directory(request.clone()))
                 .await?;
             if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 return consume_response(response);

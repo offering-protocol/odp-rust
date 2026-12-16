@@ -14,6 +14,9 @@ categories.workspace = true
 readme = "README.md"
 
 [dependencies]
+getrandom.workspace = true
+httpdate.workspace = true
+tokio = { workspace = true, features = ["time"] }
 async-trait.workspace = true
 odp-core = { version = "0.6.0", path = "../odp-core" }
 reqwest.workspace = true
@@ -24,7 +27,7 @@ url.workspace = true
 
 [dev-dependencies]
 tiny_http.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

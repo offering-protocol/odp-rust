@@ -15,6 +15,7 @@ readme = "README.md"
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 httpdate.workspace = true
