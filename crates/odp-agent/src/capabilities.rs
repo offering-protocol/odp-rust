@@ -642,6 +642,27 @@ impl ServiceClient {
 
 // JSON Schema checks uniqueItems before catalog resolution. Decimal strings
 // and timestamps also have type-specific equality (ODP Filter Value Model).
+// RFC 3339 offsets use whole minutes. Keep the seconds field separate because
+// Jiff clamps leap seconds and its fractional precision stops at nanoseconds.
+fn timestamp_key(value: &str) -> Option<(i64, &str)> {
+    use jiff::{civil::DateTime, fmt::temporal::Pieces};
+
+    let (minute, rest) = value.split_at_checked(17)?;
+    let (seconds, offset) = rest.split_at(rest.find(['Z', 'z', '+', '-'])?);
+    let seconds = if seconds.contains('.') {
+        seconds.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        seconds
+    };
+    let input = format!("{minute}00{offset}");
+    let parts = Pieces::parse(&input).ok()?;
+    // Civil arithmetic covers the full four-digit year range, including late 9999.
+    let local = DateTime::from_parts(parts.date(), parts.time()?);
+    let utc = local.duration_since(DateTime::ZERO).as_secs()
+        - i64::from(parts.to_numeric_offset()?.seconds());
+    Some((utc, seconds))
+}
+
 fn distinct_values(kind: FilterType, values: &[serde_json::Value]) -> bool {
     match kind {
         FilterType::Decimal => {
@@ -660,17 +681,9 @@ fn distinct_values(kind: FilterType, values: &[serde_json::Value]) -> bool {
         FilterType::DateTime => {
             let mut seen = BTreeSet::new();
             values.iter().all(|v| {
-                v.as_str().is_some_and(|s| {
-                    // Preserve digits beyond Chrono's nanosecond precision.
-                    let fraction = s.split_once('.').map_or("", |(_, rest)| {
-                        rest.split(['Z', 'z', '+', '-'])
-                            .next()
-                            .unwrap_or_default()
-                            .trim_end_matches('0')
-                    });
-                    chrono::DateTime::parse_from_rfc3339(s)
-                        .is_ok_and(|instant| seen.insert((instant, fraction)))
-                })
+                v.as_str()
+                    .and_then(timestamp_key)
+                    .is_some_and(|key| seen.insert(key))
             })
         }
         _ => true,
