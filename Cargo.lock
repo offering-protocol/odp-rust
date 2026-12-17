@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "odp-agent"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "odp-conformance"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "odp-agent",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "odp-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "include_dir",
  "jsonschema",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "odp-directory"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "odp-examples"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "odp-agent",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "odp-service"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
