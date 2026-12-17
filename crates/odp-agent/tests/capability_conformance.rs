@@ -588,6 +588,27 @@ mod selection {
             true,
         )
         .await;
+        check_set(
+            "date-time",
+            json!([
+                "2024-03-01T00:30:00.123456789012Z",
+                "2024-02-29T19:30:00.1234567890120-05:00"
+            ]),
+            false,
+        )
+        .await;
+        check_set(
+            "date-time",
+            json!(["9999-12-31T23:59:00Z", "9999-12-31T23:59:10.000Z"]),
+            true,
+        )
+        .await;
+        check_set(
+            "date-time",
+            json!(["2016-12-31T23:59:59Z", "2016-12-31T23:59:60Z"]),
+            true,
+        )
+        .await;
     }
 
     #[tokio::test]
